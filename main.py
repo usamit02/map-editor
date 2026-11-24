@@ -521,13 +521,6 @@ class HexEditor(tk.Tk):
                    command=self.reset_selected_line).pack(anchor="w", pady=(4, 0))
         ttk.Button(tab_edit, text="全ての線形変更 (自動補正含む) を読込時の状態に戻す",
                    command=self.reset_all_lines).pack(anchor="w")
-        ttk.Separator(tab_edit).pack(fill="x", pady=10)
-        self.save_visible_only = tk.BooleanVar(value=False)
-        ttk.Checkbutton(tab_edit, text="保存時: 道路・河川は表示中のみ保存する",
-                        variable=self.save_visible_only).pack(anchor="w")
-        self.save_towns = tk.BooleanVar(value=True)
-        ttk.Checkbutton(tab_edit, text="保存時: 表示中の市町村を towns として保存する",
-                        variable=self.save_towns).pack(anchor="w")
 
         # --- 補助画像タブ (フォルダ指定のタイルのみ)
         ttk.Button(tab_over, text="ヘックスタイルのフォルダを指定… (hex_0001.png 等)",
@@ -1635,25 +1628,21 @@ class HexEditor(tk.Tk):
                                          title="編集結果を hex.json 形式で保存")
         if not p:
             return
-        if self.save_visible_only.get():
-            roads = [self._export_entry("road", i, r) for i, r in self.roads_to_draw()]
-            rivers = [self._export_entry("river", i, r) for i, r in self.rivers_to_draw()]
-        else:
-            roads = [self._export_entry("road", i, r) for i, r in enumerate(self.data["roads"])]
-            rivers = [self._export_entry("river", i, r) for i, r in enumerate(self.data["rivers"])]
+        # 原則: ビューアーで見えている内容 (チェック・スライダーの絞り込み結果) をそのまま出力する
+        roads = [self._export_entry("road", i, r) for i, r in self.roads_to_draw()]
+        rivers = [self._export_entry("river", i, r) for i, r in self.rivers_to_draw()]
         out = {
             "settings": self.data.get("settings", {}),
             "hexes": self.data["hexes"],
             "roads": roads,
             "rivers": rivers,
         }
-        if self.save_towns.get():
-            out["towns"] = [
-                {"jiscode": g["jiscode"], "name": g["name"],
-                 "population": g["population"], "hex_id": g["hex_id"],
-                 "members": [m["jiscode"] for m in g["members"]]}
-                for g in self.visible_towns()
-            ]
+        out["towns"] = [
+            {"jiscode": g["jiscode"], "name": g["name"],
+             "population": g["population"], "hex_id": g["hex_id"],
+             "members": [m["jiscode"] for m in g["members"]]}
+            for g in self.visible_towns()
+        ]
         with open(p, "w", encoding="utf-8") as f:
             json.dump(out, f, ensure_ascii=False, indent=2)
         messagebox.showinfo("保存", f"保存しました: {p}\n"
