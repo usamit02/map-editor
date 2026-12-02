@@ -24,7 +24,7 @@ import json
 import math
 import os
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 try:
     from PIL import Image, ImageTk, ImageDraw, ImageFont
@@ -44,7 +44,12 @@ TERRAINS = {
     "mountain": {"jp": "山",   "color": "#afa08e", "char": "山"},
     "water":    {"jp": "水",   "color": "#82b4dc", "char": "水"},
     "marsh":    {"jp": "沼",   "color": "#93c2b2", "char": "沼"},
+    "fill":     {"jp": "fill", "color": "#cfcfcf", "char": ""},
 }
+
+# ゲーム側の仕様: マップは 128x128 = 16384 ヘックス固定 (CPU AI 最適化のため)
+MAP_SIZE = 128
+MAP_HEX_COUNT = MAP_SIZE * MAP_SIZE
 GRADES = ["国道", "道道・県道等", "その他"]
 # 線の描画スタイル: 太さはヘックス半径に対する比率 (v2で国道=従来の2倍, 他も同等に)
 ROAD_STYLE = {
@@ -54,10 +59,44 @@ ROAD_STYLE = {
 }
 RIVER_STYLE = {"color": "#5b8fd6", "wf": 0.44}
 
+# ヘックスの大きさはファイルごとに決める (set_geometry で更新される)。
+# 既定値は従来の道央マップ相当 (縦間隔 5000m)。
 HEX_R = 5000.0 / math.sqrt(3.0)
+HEX_DX = HEX_R * 1.5            # 横の中心間隔 = 直径 x 0.75
+HEX_DY = 5000.0                 # 縦の中心間隔 = 直径 x √3/2
+HEX_SHIFT = HEX_DY / 2.0        # 奇数列の縦ずれ
 
 
-def hex_corners(cx, cy, r=HEX_R):
+def set_geometry(diameter):
+    """ヘックス直径 (m) からジオメトリ定数を更新する"""
+    global HEX_R, HEX_DX, HEX_DY, HEX_SHIFT
+    HEX_R = diameter / 2.0
+    HEX_DX = diameter * 0.75
+    HEX_DY = diameter * math.sqrt(3.0) / 2.0
+    HEX_SHIFT = HEX_DY / 2.0
+
+
+def detect_diameter(hexes, settings=None):
+    """中心座標の間隔からヘックス直径 (m) を実測する。
+    実測できない場合は settings の hex_diameter_km、それも無ければ従来値"""
+    by = {(h["row"], h["col"]): h for h in hexes}
+    ds = []
+    for (r, c), h in by.items():
+        if (r, c + 1) in by:
+            ds.append(abs(by[(r, c + 1)]["center_x"] - h["center_x"]) / 0.75)
+        if (r + 1, c) in by:
+            ds.append(abs(h["center_y"] - by[(r + 1, c)]["center_y"]) / (math.sqrt(3.0) / 2.0))
+    if ds:
+        ds.sort()
+        return ds[len(ds) // 2]
+    if settings and settings.get("hex_diameter_km"):
+        return float(settings["hex_diameter_km"]) * 1000.0
+    return 10000.0 / math.sqrt(3.0)
+
+
+def hex_corners(cx, cy, r=None):
+    if r is None:
+        r = HEX_R
     return [
         (cx + r * math.cos(math.radians(60 * i)),
          cy + r * math.sin(math.radians(60 * i)))
@@ -126,9 +165,42 @@ def dist_point_segment(px, py, ax, ay, bx, by):
 
 
 # ---------------------------------------------------------------- ヘックス隣接と接続補正
-NEIGHBOR_OFFSETS = [(4330.127018922193, 2500.0), (4330.127018922193, -2500.0),
-                    (-4330.127018922193, 2500.0), (-4330.127018922193, -2500.0),
-                    (0.0, 5000.0), (0.0, -5000.0)]
+def neighbor_offsets():
+    return [(HEX_DX, HEX_SHIFT), (HEX_DX, -HEX_SHIFT),
+            (-HEX_DX, HEX_SHIFT), (-HEX_DX, -HEX_SHIFT),
+            (0.0, HEX_DY), (0.0, -HEX_DY)]
+
+
+def fill_missing_hexes(data):
+    """hexes が 16384 個に満たない場合、128x128 の欠けているマスを自動生成する。
+    生成したヘックスは terrain="fill"、road_score / river_score は 0。
+    中心座標は既存ヘックスの格子 (現在のジオメトリの間隔、奇数列は半間隔ずれる) から計算する。
+    戻り値: 生成した個数"""
+    hexes = data["hexes"]
+    if len(hexes) >= MAP_HEX_COUNT:
+        return 0
+    have = {(h["row"], h["col"]) for h in hexes}
+    if not hexes:
+        return 0
+    ref = next((h for h in hexes if h["row"] == 0 and h["col"] == 0), hexes[0])
+    DX, DY = HEX_DX, HEX_DY
+    x0 = ref["center_x"] - ref["col"] * DX
+    y0 = ref["center_y"] + ref["row"] * DY + (HEX_SHIFT if ref["col"] % 2 == 1 else 0.0)
+    next_id = max(h["id"] for h in hexes) + 1
+    added = 0
+    for row in range(MAP_SIZE):
+        for col in range(MAP_SIZE):
+            if (row, col) in have:
+                continue
+            hexes.append({
+                "id": next_id, "row": row, "col": col,
+                "center_x": x0 + col * DX,
+                "center_y": y0 - row * DY - (HEX_SHIFT if col % 2 == 1 else 0.0),
+                "terrain": "fill", "road_score": 0, "river_score": 0,
+            })
+            next_id += 1
+            added += 1
+    return added
 
 
 def build_neighbors(hexes):
@@ -137,7 +209,7 @@ def build_neighbors(hexes):
     neighbors = {}
     for h in hexes:
         lst = []
-        for dx, dy in NEIGHBOR_OFFSETS:
+        for dx, dy in neighbor_offsets():
             nid = pos.get((round(h["center_x"] + dx), round(h["center_y"] + dy)))
             if nid is not None:
                 lst.append(nid)
@@ -352,6 +424,267 @@ def walk_component(comp, neighbors):
     return walk
 
 
+# ------------------------------------------------------------ 道路の統合・直線化
+def offset_to_cube(row, col):
+    x = col
+    z = row - (col - (col & 1)) // 2
+    return (x, -x - z, z)
+
+
+def cube_to_offset(x, y, z):
+    return (z + (x - (x & 1)) // 2, x)
+
+
+def _cube_round(x, y, z):
+    rx, ry, rz = round(x), round(y), round(z)
+    dx, dy, dz = abs(rx - x), abs(ry - y), abs(rz - z)
+    if dx > dy and dx > dz:
+        rx = -ry - rz
+    elif dy > dz:
+        ry = -rx - rz
+    else:
+        rz = -rx - ry
+    return (rx, ry, rz)
+
+
+def hex_line(a_rc, b_rc):
+    """(row, col) の2点間を最も直線的に結ぶ (row, col) 列 (両端含む)"""
+    ax, ay, az = offset_to_cube(*a_rc)
+    bx, by, bz = offset_to_cube(*b_rc)
+    n = max(abs(bx - ax), abs(by - ay), abs(bz - az))
+    if n == 0:
+        return [a_rc]
+    out = []
+    for i in range(n + 1):
+        t = i / n
+        rc = cube_to_offset(*_cube_round(ax + (bx - ax) * t,
+                                         ay + (by - ay) * t,
+                                         az + (bz - az) * t))
+        if not out or out[-1] != rc:
+            out.append(rc)
+    return out
+
+
+def thin_hex_set(hex_set, neighbors, protected=frozenset()):
+    """連結を保ちながら削れるヘックスを繰り返し削り、1ヘックス幅の線にする。
+    端点 (隣接1以下) は削らない。protected のヘックスは同じ周回では後に回す"""
+    S = set(hex_set)
+
+    def removable(h):
+        ns = [n for n in neighbors.get(h, []) if n in S]
+        # 1ヘックス幅の線 (端点・直線・角) は削らない。太い部分だけを対象にする。
+        # 既存路線のヘックスは保護を強め、隣接4以上の深い部分でだけ削る
+        if len(ns) <= (3 if h in protected else 2):
+            return False
+        ns_set = set(ns)
+        seen = {ns[0]}
+        stack = [ns[0]]
+        while stack:
+            u = stack.pop()
+            for nb in neighbors.get(u, []):
+                if nb in ns_set and nb not in seen:
+                    seen.add(nb)
+                    stack.append(nb)
+        return seen == ns_set
+
+    changed = True
+    while changed:
+        changed = False
+        for h in sorted(S, key=lambda v: (v in protected, v)):
+            if h in S and removable(h):
+                S.discard(h)
+                changed = True
+    return S
+
+
+def build_segments(S, neighbors):
+    """ヘックス集合を、端点・分岐点で区切った区間 (ヘックス列) に分割する"""
+    deg = {h: sum(1 for n in neighbors.get(h, []) if n in S) for h in S}
+    nodes = {h for h in S if deg[h] != 2}
+    used = set()
+
+    def edge(a, b):
+        return (a, b) if a < b else (b, a)
+
+    segments = []
+    for node in sorted(nodes):
+        for nb in neighbors.get(node, []):
+            if nb not in S or edge(node, nb) in used:
+                continue
+            path = [node, nb]
+            used.add(edge(node, nb))
+            prev, cur = node, nb
+            while cur not in nodes:
+                nxts = [n for n in neighbors.get(cur, []) if n in S and n != prev]
+                if not nxts:
+                    break
+                used.add(edge(cur, nxts[0]))
+                path.append(nxts[0])
+                prev, cur = cur, nxts[0]
+            segments.append(path)
+    for h in sorted(S):  # 端点も分岐も無い循環成分
+        for nb in neighbors.get(h, []):
+            if nb in S and edge(h, nb) not in used:
+                path = [h, nb]
+                used.add(edge(h, nb))
+                prev, cur = h, nb
+                while cur != h:
+                    nxts = [n for n in neighbors.get(cur, []) if n in S and n != prev]
+                    if not nxts:
+                        break
+                    used.add(edge(cur, nxts[0]))
+                    path.append(nxts[0])
+                    prev, cur = cur, nxts[0]
+                segments.append(path)
+    for h in sorted(S):
+        if deg[h] == 0:
+            segments.append([h])
+    return segments
+
+
+def straighten_chain(chain, hex_by_id, rc_to_id, tol, keep_hexes=frozenset()):
+    """区間を、直線からの偏差が tol (m) を超える点でのみ分割し、
+    各区間をヘックス直線に置き換えた経路にする。
+    keep_hexes に含まれるヘックス (他の路線との分岐点など) は必ず経由する"""
+    if len(chain) <= 2:
+        return list(chain)
+    pts = [(hex_by_id[h]["center_x"], hex_by_id[h]["center_y"]) for h in chain]
+    keep = {0, len(chain) - 1}
+    keep.update(i for i, h in enumerate(chain) if h in keep_hexes)
+    stack = [(0, len(chain) - 1)]
+    while stack:
+        i0, i1 = stack.pop()
+        if i1 - i0 < 2:
+            continue
+        x0, y0 = pts[i0]
+        x1, y1 = pts[i1]
+        dx, dy = x1 - x0, y1 - y0
+        L = math.hypot(dx, dy) or 1.0
+        worst, wd = None, tol
+        for i in range(i0 + 1, i1):
+            d = abs((pts[i][0] - x0) * dy - (pts[i][1] - y0) * dx) / L
+            if d > wd:
+                worst, wd = i, d
+        if worst is not None:
+            keep.add(worst)
+            stack.append((i0, worst))
+            stack.append((worst, i1))
+    keep = sorted(keep)
+    out = []
+    for a, b in zip(keep, keep[1:]):
+        ha, hb = hex_by_id[chain[a]], hex_by_id[chain[b]]
+        ids = [rc_to_id[rc] for rc in hex_line((ha["row"], ha["col"]), (hb["row"], hb["col"]))]
+        if out and ids and out[-1] == ids[0]:
+            ids = ids[1:]
+        out.extend(ids)
+    return out
+
+
+def integrate_detected_roads(existing_entries, det_kokudo, det_other, neighbors, hex_by_id, tol):
+    """既存路線は欠損させず、画像検出ヘックスを取り込む。
+    - 既存路線: 各経路を個別に直線化するだけ (端点と、他の路線と共有する分岐点は必ず経由)
+    - 検出ヘックス: 既存と重なる分は取り込み済みとして除外。残りを成分ごとに処理する。
+      1〜2ヘックスの成分は隣接する既存経路へ挿入、それ以外は
+      「1つの既存路線に沿う平行な影」なら重複として捨て、
+      そうでなければ成分内だけで細線化・直線化して新規路線として追加する。
+    戻り値: (new_entries, stats)"""
+    from collections import Counter
+    rc_to_id = {(h["row"], h["col"]): hid for hid, h in hex_by_id.items()}
+    existing_hex = set()
+    for e in existing_entries:
+        existing_hex.update(e["path"])
+    # 他の路線と共有されているヘックス = 分岐点 (直線化でも必ず経由する)
+    shared = {h for h, c in Counter(h for e in existing_entries for h in e["path"]).items() if c >= 2}
+    entries = [{"name": e["name"], "path": list(e["path"])} for e in existing_entries]
+    hex_names = {}
+    for e in entries:
+        for h in e["path"]:
+            hex_names.setdefault(h, set()).add(e["name"])
+    stats = {"inserted": 0, "shadow_dropped": 0, "noise_dropped": 0, "new_routes": 0}
+
+    def insert_single(h, class_entries):
+        """1ヘックスを、隣接する既存経路の最適な位置へ挿入する。成功したら True"""
+        cands = [e for e in class_entries
+                 if any(nb in e["path"] for nb in neighbors.get(h, []))]
+        if not cands:
+            cands = [e for e in entries
+                     if any(nb in e["path"] for nb in neighbors.get(h, []))]
+        if not cands:
+            return False
+
+        def plen(p):
+            return sum(math.hypot(hex_by_id[a]["center_x"] - hex_by_id[b]["center_x"],
+                                  hex_by_id[a]["center_y"] - hex_by_id[b]["center_y"])
+                       for a, b in zip(p, p[1:]))
+        best_e, best_pos, best_len = None, None, None
+        for e in cands:
+            path = e["path"]
+            for pos in range(1, len(path)):  # 両端には挿入しない (端点を変えないため)
+                L = plen(path[:pos] + [h] + path[pos:])
+                if best_len is None or L < best_len:
+                    best_e, best_pos, best_len = e, pos, L
+        best_e["path"].insert(best_pos, h)
+        return True
+
+    jobs = [
+        (set(det_kokudo) - existing_hex, [e for e in entries if "国道" in e["name"]], "国道（画像検出）"),
+        (set(det_other) - existing_hex, [e for e in entries if "国道" not in e["name"]], "道路（画像検出）"),
+    ]
+    for det, class_entries, fallback in jobs:
+        for comp in components_of(det, neighbors):
+            comp_set = set(comp)
+            if len(comp) <= 2:
+                ok = False
+                for h in comp:
+                    if h not in existing_hex and insert_single(h, class_entries):
+                        existing_hex.add(h)
+                        stats["inserted"] += 1
+                        ok = True
+                if not ok:
+                    stats["noise_dropped"] += len(comp)
+                continue
+            # 平行な影の判定: 全ヘックスが既存に隣接し、その大半が同一名の路線に沿う
+            adj_names = Counter()
+            n_adj = 0
+            for h in comp:
+                names_h = set()
+                for nb in neighbors.get(h, []):
+                    names_h |= hex_names.get(nb, set())
+                if names_h:
+                    n_adj += 1
+                    for nm in names_h:
+                        adj_names[nm] += 1
+            if (n_adj == len(comp) and adj_names
+                    and adj_names.most_common(1)[0][1] >= 0.7 * len(comp)):
+                stats["shadow_dropped"] += len(comp)
+                continue
+            # 新規路線: 成分内だけで細線化し、区間ごとに直線化する
+            thin = thin_hex_set(comp_set, neighbors)
+            for chain in build_segments(thin, neighbors):
+                if len(chain) < 2:
+                    continue
+                path = straighten_chain(chain, hex_by_id, rc_to_id, tol)
+                if len(path) < 2:
+                    continue
+                cnt = Counter()
+                chain_set = set(chain)
+                for h in chain:
+                    for nb in neighbors.get(h, []):
+                        if nb not in chain_set:
+                            for nm in hex_names.get(nb, ()):
+                                cnt[nm] += 1
+                name = cnt.most_common(1)[0][0] if cnt else fallback
+                entries.append({"name": name, "path": path})
+                stats["new_routes"] += 1
+    # 既存路線 (+挿入分) を直線化する。分岐点は必ず経由させる
+    shared_now = {h for h, c in Counter(h for e in entries for h in e["path"]).items() if c >= 2}
+    for e in entries[:len(existing_entries)]:
+        if len(e["path"]) >= 3:
+            e["path"] = straighten_chain(e["path"], hex_by_id, rc_to_id, tol,
+                                         keep_hexes=shared | shared_now)
+    return entries, stats
+
+
 # ---------------------------------------------------------------- アプリ本体
 class HexEditor(tk.Tk):
     def __init__(self):
@@ -368,6 +701,7 @@ class HexEditor(tk.Tk):
         self.indiv_rivers = set()
         self.indiv_towns = set()
         self.selected_hex = None
+        self.airports = []             # [{"name": str, "hex_id": int}] hex.json の airports
         self.selected_line = None      # ("road"|"river", index)
         self._drag_point = None        # (kind, index, path_index) ドラッグ中の経路点
         self._drag_xy = None           # ドラッグ中のマウス位置 (画面座標)
@@ -494,6 +828,14 @@ class HexEditor(tk.Tk):
         self.indiv_town_label.pack(anchor="w")
         ttk.Label(tab_town, text="※個別追加した市町村は人口の下限に関係なく表示されます",
                   wraplength=300).pack(anchor="w", pady=(4, 0))
+        ttk.Separator(tab_town).pack(fill="x", pady=10)
+        ttk.Label(tab_town, text="空港").pack(anchor="w")
+        ttk.Button(tab_town, text="選択中のヘックスに空港を追加…",
+                   command=self.add_airport).pack(anchor="w", pady=(4, 0))
+        self.airport_list = tk.Listbox(tab_town, height=5, width=34)
+        self.airport_list.pack(anchor="w", fill="x", pady=(4, 0))
+        ttk.Button(tab_town, text="選択した空港を削除",
+                   command=self.delete_airport).pack(anchor="w")
 
         # --- 地形・線形編集タブ
         ttk.Label(tab_edit, text="操作モード").pack(anchor="w", pady=(6, 0))
@@ -509,6 +851,8 @@ class HexEditor(tk.Tk):
         ttk.Label(tab_edit, text="塗る地形").pack(anchor="w", pady=(10, 0))
         self.paint_terrain = tk.StringVar(value="plain")
         for key, t in TERRAINS.items():
+            if key == "fill":
+                continue  # fill は自動生成専用で、塗り替え対象にしない
             ttk.Radiobutton(tab_edit, text=f"{t['jp']} ({key})", variable=self.paint_terrain,
                             value=key).pack(anchor="w")
         self.show_terrain_char = tk.BooleanVar(value=False)
@@ -555,7 +899,7 @@ class HexEditor(tk.Tk):
         ttk.Separator(tab_over).pack(fill="x", pady=10)
         ttk.Label(tab_over, text="タイル画像の解析 (上のフォルダ指定で地理院地図のタイルを選んでから)",
                   wraplength=300).pack(anchor="w")
-        ttk.Button(tab_over, text="タイルを解析して道路ヘックスを追加",
+        ttk.Button(tab_over, text="タイルを解析して道路を統合・直線化",
                    command=self.detect_roads_from_tiles).pack(anchor="w", pady=(4, 0))
         self.detect_label = ttk.Label(tab_over, text="", wraplength=300)
         self.detect_label.pack(anchor="w")
@@ -623,10 +967,15 @@ class HexEditor(tk.Tk):
             self.redraw()
 
     def set_hex_data(self, data, path=""):
+        set_geometry(detect_diameter(data["hexes"], data.get("settings") or {}))
+        self._filled_count = fill_missing_hexes(data)
         self.data = data
         self.hex_by_id = {h["id"]: h for h in data["hexes"]}
-        xs = [h["center_x"] for h in data["hexes"]]
-        ys = [h["center_y"] for h in data["hexes"]]
+        # 全体表示の範囲は fill を除いた実ヘックスのみで決める
+        real_hexes = [h for h in data["hexes"] if h.get("terrain") != "fill"] or data["hexes"]
+        self.real_hexes = real_hexes
+        xs = [h["center_x"] for h in real_hexes]
+        ys = [h["center_y"] for h in real_hexes]
         self.min_x, self.max_y = min(xs) - HEX_R, max(ys) + HEX_R
         self.map_span = ((max(xs) + HEX_R) - self.min_x, self.max_y - (min(ys) - HEX_R))
         self.map_center = (self.min_x + self.map_span[0] / 2, self.max_y - self.map_span[1] / 2)
@@ -637,10 +986,16 @@ class HexEditor(tk.Tk):
         self._orig_paths = {"roads": _copy.deepcopy(data.get("roads", [])),
                             "rivers": _copy.deepcopy(data.get("rivers", []))}
         self._manual_backup = {}
+        self.airports = [{"name": a.get("name", ""), "hex_id": a.get("hex_id")}
+                         for a in (data.get("airports") or [])]
+        self._refresh_airport_list()
         saved = data.get("towns") or []
         if saved and self.towns_all:
             self.indiv_towns = {t["jiscode"] for t in saved}
-        self.file_label.config(text=os.path.basename(path) if path else "")
+        label = os.path.basename(path) if path else ""
+        if getattr(self, "_filled_count", 0):
+            label += f"  (fill自動生成 {self._filled_count} 件 → 16384ヘックス)"
+        self.file_label.config(text=label)
         self._update_towns_in_map()
         self.fit_view()
         self._update_indiv_labels()
@@ -657,7 +1012,8 @@ class HexEditor(tk.Tk):
         self.town_groups = []
         if not self.data or not self.towns_all:
             return
-        hexes = self.data["hexes"]
+        # 市町村の所属判定は実ヘックスのみ (fill 領域の市町村は表示しない)
+        hexes = getattr(self, "real_hexes", None) or self.data["hexes"]
         for t in self.towns_all:
             try:
                 x, y = t["epsg3857"]["x"], t["epsg3857"]["y"]
@@ -666,6 +1022,13 @@ class HexEditor(tk.Tk):
             hid = find_hex_id(x, y, hexes)
             if hid is not None:
                 self.towns_in_map.append({**t, "hex_id": hid})
+        # 空港は市町村と同一ヘックスに置けない: 重なる空港は除外する
+        if getattr(self, "airports", None):
+            town_hexes = {t["hex_id"] for t in self.towns_in_map}
+            kept = [a for a in self.airports if a["hex_id"] not in town_hexes]
+            if len(kept) != len(self.airports):
+                self.airports = kept
+                self._refresh_airport_list()
         # 同一ヘックスに複数ある場合は人口を合算し、最も人口の多い市町村だけを代表として残す
         by_hex = {}
         for t in self.towns_in_map:
@@ -883,8 +1246,10 @@ class HexEditor(tk.Tk):
             pil_over = Image.new("RGBA", (vw0, vh0), (0, 0, 0, 0))
             dr_over = ImageDraw.Draw(pil_over)
         self._pil_over = pil_over
-        # ヘックス
+        # ヘックス (fill は表示しない)
         for hx in self.data["hexes"]:
+            if hx.get("terrain") == "fill":
+                continue
             pts = []
             for (cx, cy) in hex_corners(hx["center_x"], hx["center_y"]):
                 pts.extend(self.to_screen(cx, cy))
@@ -902,6 +1267,8 @@ class HexEditor(tk.Tk):
             c.create_image(0, 0, image=self._under_photo, anchor="nw")
             # ヘックス枠は透過に関係なく常に表示する
             for hx in self.data["hexes"]:
+                if hx.get("terrain") == "fill":
+                    continue
                 pts = []
                 for (cx, cy) in hex_corners(hx["center_x"], hx["center_y"]):
                     pts.extend(self.to_screen(cx, cy))
@@ -910,10 +1277,10 @@ class HexEditor(tk.Tk):
         # 補助画像タイル (ヘックスの上、線・市町村の下)。拡大縮小・移動に追従
         if self.tile_paths and self.show_overlay.get():
             vw, vh = self.canvas.winfo_width(), self.canvas.winfo_height()
-            tw, th = int(2 * HEX_R * s), int(2 * 2500.0 * s)
+            tw, th = int(2 * HEX_R * s), int(HEX_DY * s)
             if tw > 2 and th > 2:
                 for hx in self.data["hexes"]:
-                    if hx["id"] not in self.tile_paths:
+                    if hx.get("terrain") == "fill" or hx["id"] not in self.tile_paths:
                         continue
                     sx, sy = self.to_screen(hx["center_x"], hx["center_y"])
                     if sx + tw / 2 < 0 or sy + th / 2 < 0 or sx - tw / 2 > vw or sy - th / 2 > vh:
@@ -923,6 +1290,8 @@ class HexEditor(tk.Tk):
         # 地形の文字と選択ヘックス
         if self.show_terrain_char.get() and r_px >= 11:
             for hx in self.data["hexes"]:
+                if hx.get("terrain") == "fill":
+                    continue
                 sx, sy = self.to_screen(hx["center_x"], hx["center_y"])
                 if dr_over is not None and a_hex < 100:
                     dr_over.text((sx, sy), TERRAINS[hx["terrain"]]["char"],
@@ -1057,6 +1426,23 @@ class HexEditor(tk.Tk):
                     c.create_text(sx + r_px * 0.75, sy, text=g["name"], anchor="w",
                                   font=("Meiryo", max(6, int(r_px * 0.5)), "bold"),
                                   fill=blend("#7b1010", a_towns))
+        # 空港: 滑走路アイコンをヘックス中央に表示 (市町村とは同一ヘックスに置けない)
+        for a in self.airports:
+            hx = self.hex_by_id.get(a["hex_id"])
+            if hx is None or hx.get("terrain") == "fill":
+                continue
+            sx, sy = self.to_screen(hx["center_x"], hx["center_y"])
+            if towns_pil:
+                self._draw_airport_icon_pil(dr_over, sx, sy, r_px, a_towns)
+                if r_px >= 8:
+                    dr_over.text((sx + r_px * 0.85, sy), a["name"],
+                                 font=self._pil_font(r_px * 0.5), fill=rgba("#14406b", a_towns), anchor="lm")
+            else:
+                self._draw_airport_icon(sx, sy, r_px)
+                if r_px >= 8:
+                    c.create_text(sx + r_px * 0.85, sy, text=a["name"], anchor="w",
+                                  font=("Meiryo", max(6, int(r_px * 0.5)), "bold"),
+                                  fill=blend("#14406b", a_towns))
         if pil_over is not None and towns_pil:
             self._over_photo = ImageTk.PhotoImage(pil_over)
             c.create_image(0, 0, image=self._over_photo, anchor="nw")
@@ -1142,6 +1528,32 @@ class HexEditor(tk.Tk):
                     wy += max(2, int(u * 0.3))
         dr.line([sx - 1.15 * u, base, sx + 1.25 * u, base], fill=color, width=max(1, int(u * 0.14)))
 
+    def _draw_airport_icon_pil(self, dr, sx, sy, r_px, alpha):
+        """空港アイコン (滑走路) を PIL レイヤーに描く"""
+        u = max(3.0, r_px * 0.42)
+        body = rgba("#3a3f44", alpha)
+        line = rgba("#ffffff", alpha)
+        dr.rectangle([sx - 1.15 * u, sy - 0.3 * u, sx + 1.15 * u, sy + 0.3 * u], fill=body)
+        for dx in (-0.8, -0.27, 0.27, 0.8):
+            dr.rectangle([sx + (dx - 0.14) * u, sy - 0.05 * u,
+                          sx + (dx + 0.14) * u, sy + 0.05 * u], fill=line)
+        dr.rectangle([sx + 0.62 * u, sy - 0.85 * u, sx + 0.78 * u, sy - 0.3 * u], fill=body)
+
+    def _draw_airport_icon(self, sx, sy, r_px):
+        """空港アイコン (滑走路+管制塔) を (sx, sy) 中心に描く"""
+        c = self.canvas
+        u = max(3.0, r_px * 0.42)
+        a = self.opacity_towns.get()
+        body = blend("#3a3f44", a)
+        line = blend("#ffffff", a)
+        c.create_rectangle(sx - 1.15 * u, sy - 0.3 * u, sx + 1.15 * u, sy + 0.3 * u,
+                           fill=body, outline="")
+        for dx in (-0.8, -0.27, 0.27, 0.8):
+            c.create_rectangle(sx + (dx - 0.14) * u, sy - 0.05 * u,
+                               sx + (dx + 0.14) * u, sy + 0.05 * u, fill=line, outline="")
+        c.create_rectangle(sx + 0.62 * u, sy - 0.85 * u, sx + 0.78 * u, sy - 0.3 * u,
+                           fill=body, outline="")
+
     def _draw_city_icon(self, sx, sy, r_px):
         """都市アイコン (ビル群) を (sx, sy) 中心に描く"""
         c = self.canvas
@@ -1161,6 +1573,57 @@ class HexEditor(tk.Tk):
                             c.create_rectangle(wx, wy, wx + 1.6, wy + 1.6, fill=win_color, outline="")
         c.create_line(sx - 1.15 * u, base, sx + 1.25 * u, base, fill=color, width=max(1, int(u * 0.14)))
 
+    # ------------------------------------------------------------ 空港
+    def _refresh_airport_list(self):
+        lb = getattr(self, "airport_list", None)
+        if lb is None:
+            return
+        lb.delete(0, "end")
+        for a in self.airports:
+            lb.insert("end", f"{a['name']} (hex {a['hex_id']})")
+
+    def add_airport(self):
+        if not self.data:
+            return
+        if self.selected_hex is None or self.selected_hex not in self.hex_by_id:
+            messagebox.showwarning("空港の追加", "先にマップでヘックスを選択してください")
+            return
+        hx = self.hex_by_id[self.selected_hex]
+        if hx.get("terrain") == "fill":
+            messagebox.showwarning("空港の追加", "fill のヘックスには空港を追加できません")
+            return
+        if any(a["hex_id"] == self.selected_hex for a in self.airports):
+            messagebox.showwarning("空港の追加", "このヘックスには既に空港があります")
+            return
+        if any(g["hex_id"] == self.selected_hex for g in self.town_groups):
+            messagebox.showwarning("空港の追加", "市町村のあるヘックスには空港を置けません")
+            return
+        name = None
+        while name is None:
+            v = simpledialog.askstring("空港の追加", "空港の名称を入力してください (必須)",
+                                       parent=self)
+            if v is None:
+                return  # キャンセル
+            if v.strip():
+                name = v.strip()
+            else:
+                messagebox.showwarning("空港の追加", "名称は必須です。入力してください")
+        self.airports.append({"name": name, "hex_id": self.selected_hex})
+        self._refresh_airport_list()
+        self.redraw()
+
+    def delete_airport(self):
+        lb = getattr(self, "airport_list", None)
+        if lb is None:
+            return
+        sel = lb.curselection()
+        if not sel:
+            messagebox.showwarning("空港の削除", "リストで削除する空港を選択してください")
+            return
+        del self.airports[sel[0]]
+        self._refresh_airport_list()
+        self.redraw()
+
     def apply_pop_entry(self):
         try:
             thr = int(self.pop_entry.get().replace(",", "").strip() or 0)
@@ -1176,11 +1639,12 @@ class HexEditor(tk.Tk):
     # ------------------------------------------------------------ 操作
     def hex_at(self, px, py):
         x, y = self.to_world(px, py)
-        hid = find_hex_id(x, y, self.data["hexes"])
+        targets = getattr(self, "real_hexes", None) or self.data["hexes"]
+        hid = find_hex_id(x, y, targets)
         if hid is not None:
             return hid
         best, bd = None, None
-        for hx in self.data["hexes"]:
+        for hx in targets:
             d = (hx["center_x"] - x) ** 2 + (hx["center_y"] - y) ** 2
             if bd is None or d < bd:
                 best, bd = hx["id"], d
@@ -1444,10 +1908,9 @@ class HexEditor(tk.Tk):
 
     # ------------------------------------------------------------ タイル解析で道路追加
     def detect_roads_from_tiles(self):
-        """各ヘックスのタイル画像を解析し、道があるのに roads.path に無いヘックスを追加する。
-        国道 (赤線) とその他道路 (黄線) を別々に判定し、未収録ヘックスの連結成分を
-        1本の経路として追加する (名前は隣接する既存路線から推定、無ければ「(画像検出)」)。
-        1ヘックスだけの成分は、隣接する既存経路へ挿入する"""
+        """各ヘックスのタイル画像を解析し (国道=赤線、その他=黄線)、検出ヘックスを取り込む。
+        既存路線は各経路を直線化するだけで欠損させない。検出分は、既存路線に沿う平行な
+        重複 (影) を除き、新規路線として追加する (名前は隣接する既存路線から推定)"""
         if not self.data:
             return
         if not self.tile_paths:
@@ -1473,69 +1936,24 @@ class HexEditor(tk.Tk):
                 det_k.add(hid)
             if o:
                 det_o.add(hid)
-        kokudo_hex = set()
-        all_hex = set()
-        for e in self.data["roads"]:
-            all_hex.update(e["path"])
-            if "国道" in e["name"]:
-                kokudo_hex.update(e["path"])
-        added_entries = []
-        added_hexes = 0
-        inserted_hexes = 0
-        kokudo_entries = [e for e in self.data["roads"] if "国道" in e["name"]]
-        other_entries = [e for e in self.data["roads"] if "国道" not in e["name"]]
-        jobs = [
-            (det_k - kokudo_hex, kokudo_entries, "国道（画像検出）"),
-            (det_o - all_hex - det_k, other_entries, "道路（画像検出）"),
-        ]
-        from collections import Counter
-        for missing, class_entries, fallback in jobs:
-            named_sets = [(e["name"], set(e["path"])) for e in class_entries]
-            for comp in components_of(missing, self.neighbors):
-                if len(comp) == 1:
-                    h = comp[0]
-                    cands = [e for e in class_entries
-                             if any(nb in e["path"] for nb in self.neighbors.get(h, []))]
-                    if not cands:
-                        # 同じ区分の経路が隣接しない場合は、区分を問わず隣接経路へ挿入する
-                        cands = [e for e in self.data["roads"]
-                                 if any(nb in e["path"] for nb in self.neighbors.get(h, []))]
-                    if not cands:
-                        continue
-                    best_e, best_pos, best_len = None, None, None
-                    for e in cands:
-                        path = e["path"]
-                        for pos in range(0, len(path) + 1):
-                            cand = path[:pos] + [h] + path[pos:]
-                            L = sum(self._hex_dist(cand[i], cand[i + 1]) for i in range(len(cand) - 1))
-                            if best_len is None or L < best_len:
-                                best_e, best_pos, best_len = e, pos, L
-                    best_e["path"].insert(best_pos, h)
-                    inserted_hexes += 1
-                    added_hexes += 1
-                    added_entries.append(best_e["name"])
-                    continue
-                cnt = Counter()
-                comp_set = set(comp)
-                for h in comp:
-                    for nb in self.neighbors.get(h, []):
-                        if nb not in comp_set:
-                            for name, hexset in named_sets:
-                                if nb in hexset:
-                                    cnt[name] += 1
-                name = cnt.most_common(1)[0][0] if cnt else fallback
-                walk = walk_component(comp, self.neighbors)
-                self.data["roads"].append({"name": name, "path": walk})
-                added_entries.append(name)
-                added_hexes += len(comp)
-        new_routes = len(added_entries) - inserted_hexes
+        if not det_k and not det_o:
+            self.detect_label.config(
+                text=f"検出: 国道のあるヘックス {len(det_k)} / その他道路 {len(det_o)}\n"
+                     "※検出が 0 の場合は、標高画像のタイルではなく地理院地図のタイルフォルダか確認してください")
+            return
+        before_entries = len(self.data["roads"])
+        new_entries, stats = integrate_detected_roads(
+            self.data["roads"], det_k, det_o, self.neighbors, self.hex_by_id, HEX_DY)
+        self.data["roads"] = new_entries
+        self._manual_backup.clear()
+        self.selected_line = None
+        self.indiv_roads.clear()
+        self._update_indiv_labels()
         self.detect_label.config(
             text=f"検出: 国道のあるヘックス {len(det_k)} / その他道路 {len(det_o)}\n"
-                 f"追加: {added_hexes} ヘックス (新規経路 {new_routes} 本・既存経路への挿入 {inserted_hexes} 件)"
-                 + (f" ({', '.join(sorted(set(added_entries)))})" if added_entries else "")
-                 + ("\n※検出が 0 の場合は、標高画像のタイルではなく地理院地図のタイルフォルダか確認してください"
-                    if not det_k and not det_o else
-                    "\n※続けて「ヘックス間接続を自動補正」を押すと、同名セグメントと結合できます"))
+                 f"取り込み: 新規路線 {stats['new_routes']} 本・既存経路への挿入 {stats['inserted']} 件 / "
+                 f"重複として除外 {stats['shadow_dropped']} ヘックス・ノイズ {stats['noise_dropped']} 件\n"
+                 f"路線 {before_entries} 本 → {len(new_entries)} 本 (既存路線は直線化のみで、欠損しないようにしました)")
         self.redraw()
 
     # ------------------------------------------------------------ 個別追加
@@ -1636,6 +2054,7 @@ class HexEditor(tk.Tk):
             "hexes": self.data["hexes"],
             "roads": roads,
             "rivers": rivers,
+            "airports": [{"name": a["name"], "hex_id": a["hex_id"]} for a in self.airports],
         }
         out["towns"] = [
             {"jiscode": g["jiscode"], "name": g["name"],
