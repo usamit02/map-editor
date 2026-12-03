@@ -600,6 +600,260 @@ def straighten_chain(chain, hex_by_id, rc_to_id, tol, keep_hexes=frozenset()):
     return out
 
 
+# ------------------------------------------------------------ 直線化・単線化
+def _offset_to_cube_p(row, col, parity):
+    """offset (row, col) -> cube。parity は列のずれ方向 ('odd' / 'even')"""
+    x = col
+    if parity == "even":
+        z = row - (col + (col & 1)) // 2
+    else:
+        z = row - (col - (col & 1)) // 2
+    return (x, -x - z, z)
+
+
+def _cube_to_offset_p(x, y, z, parity):
+    if parity == "even":
+        return (z + (x + (x & 1)) // 2, x)
+    return (z + (x - (x & 1)) // 2, x)
+
+
+def detect_cube_parity(hex_by_id, neighbors):
+    """データの列のずれ方向を判定する。parity ごとに、cube 距離1の
+    (row, col) 集合が実際の隣接ヘックスの集合と一致するかで決める。
+    hex_line の汎用変換はデータによっては実際の隣接と食い違うため、
+    直線化・単線化ではこちらで判定した parity を使う"""
+    cube_dirs = ((1, -1, 0), (1, 0, -1), (0, 1, -1),
+                 (-1, 1, 0), (-1, 0, 1), (0, -1, 1))
+    score = {"odd": 0, "even": 0}
+    checked = 0
+    for hid, h in hex_by_id.items():
+        actual = {
+            (hex_by_id[nb]["row"], hex_by_id[nb]["col"])
+            for nb in neighbors.get(hid, [])
+            if nb in hex_by_id
+        }
+        if len(actual) < 6:
+            continue
+        for parity in ("odd", "even"):
+            x, y, z = _offset_to_cube_p(h["row"], h["col"], parity)
+            rcs = {
+                _cube_to_offset_p(x + dx, y + dy, z + dz, parity)
+                for dx, dy, dz in cube_dirs
+            }
+            if rcs == actual:
+                score[parity] += 1
+        checked += 1
+        if checked >= 200:
+            break
+    return "even" if score["even"] > score["odd"] else "odd"
+
+
+def _hex_line_p(a_rc, b_rc, parity):
+    """parity を指定できる hex_line (直線化・単線化専用)"""
+    ax, ay, az = _offset_to_cube_p(*a_rc, parity)
+    bx, by, bz = _offset_to_cube_p(*b_rc, parity)
+    n = max(abs(bx - ax), abs(by - ay), abs(bz - az))
+    if n == 0:
+        return [a_rc]
+    out = []
+    for i in range(n + 1):
+        t = i / n
+        rc = _cube_to_offset_p(*_cube_round(ax + (bx - ax) * t,
+                                            ay + (by - ay) * t,
+                                            az + (bz - az) * t), parity)
+        if not out or out[-1] != rc:
+            out.append(rc)
+    return out
+
+
+def _dilated(hex_set, neighbors):
+    """ヘックス集合と、その隣接ヘックス全てを含む集合 (回廊)"""
+    out = set(hex_set)
+    for h in hex_set:
+        out.update(neighbors.get(h, []))
+    return out
+
+
+def _straighten_span(span, hex_by_id, rc_to_id, neighbors, parity="odd"):
+    """区間を回廊付きで直線化する: 直線が元の区間の回廊 (元のヘックスと
+    その隣接) から出ない範囲で、できるだけ遠くまでヘックス直線で結ぶ"""
+    if len(span) <= 2:
+        return list(span)
+    corridor_rc = {
+        (hex_by_id[h]["row"], hex_by_id[h]["col"])
+        for h in _dilated(set(span), neighbors)
+        if h in hex_by_id
+    }
+
+    def line_ids(i, j):
+        ha, hb = hex_by_id[span[i]], hex_by_id[span[j]]
+        rcs = _hex_line_p((ha["row"], ha["col"]), (hb["row"], hb["col"]), parity)
+        if any(rc not in corridor_rc for rc in rcs):
+            return None
+        return [rc_to_id[rc] for rc in rcs]
+
+    out = []
+    i = 0
+    while i < len(span) - 1:
+        ids = line_ids(i, len(span) - 1)
+        nxt = len(span) - 1
+        if ids is None:
+            nxt = i + 1
+            ids = line_ids(i, i + 1)
+            j = i + 2
+            while j < len(span):
+                cand = line_ids(i, j)
+                if cand is None:
+                    break
+                nxt, ids = j, cand
+                j += 1
+        if ids is None:
+            out.append(span[i])
+            i += 1
+            continue
+        if out and out[-1] == ids[0]:
+            ids = ids[1:]
+        out.extend(ids)
+        i = nxt
+    return out
+
+
+def straighten_corridor(path, hex_by_id, rc_to_id, neighbors, keep_hexes=frozenset(), parity="odd"):
+    """回廊付き直線化。keep_hexes (分岐・合流ヘックス) と両端は必ず経由する"""
+    if len(path) <= 2:
+        return list(path)
+    anchors = {0, len(path) - 1}
+    anchors.update(i for i, h in enumerate(path) if h in keep_hexes)
+    anchors = sorted(anchors)
+    out = []
+    for a, b in zip(anchors, anchors[1:]):
+        seg = _straighten_span(path[a:b + 1], hex_by_id, rc_to_id, neighbors, parity)
+        if out and seg and out[-1] == seg[0]:
+            seg = seg[1:]
+        out.extend(seg)
+    return out
+
+
+def _path_coverage(path_set, other_set, neighbors):
+    """path_set のヘックスのうち、other_set 自体かその隣接にある割合"""
+    if not path_set:
+        return 0.0
+    near = 0
+    for h in path_set:
+        if h in other_set or any(n in other_set for n in neighbors.get(h, [])):
+            near += 1
+    return near / len(path_set)
+
+
+def _join_segments(segments):
+    """build_segments の区間列を、端点の共有でつないで最も長い1本にする"""
+    segs = [list(s) for s in segments if len(s) >= 2]
+    if not segs:
+        single = [list(s) for s in segments if s]
+        return single[0] if single else None
+    segs.sort(key=len, reverse=True)
+    chain = segs.pop(0)
+    progressed = True
+    while segs and progressed:
+        progressed = False
+        for end in (0, -1):
+            tip = chain[end]
+            cands = [s for s in segs if s[0] == tip or s[-1] == tip]
+            if not cands:
+                continue
+            cands.sort(key=len, reverse=True)
+            s = cands[0]
+            segs.remove(s)
+            if end == -1:
+                chain = chain + (s[1:] if s[0] == tip else s[-2::-1])
+            else:
+                chain = (s[:-1] if s[-1] == tip else list(reversed(s))[:-1]) + chain
+            progressed = True
+    return chain
+
+
+def merge_parallel_routes(entries, neighbors, hex_by_id, rc_to_id, hex_names, parity="odd"):
+    """同名路線の平行重複 (上下線など) を、帯の中心線1本に単線化する。
+    hex_names: ヘックス -> そのヘックスを通る路線名の集合 (接合判定用)。
+    接合ヘックスを失う組や、元の経路が中心線の回廊に収まらない組は
+    単線化しない (元のまま残す)。戻り値: (new_entries, 単線化した組数)"""
+    from collections import Counter
+    by_name = {}
+    for idx, e in enumerate(entries):
+        by_name.setdefault(e["name"], []).append(idx)
+
+    replaced = {}
+    dropped = set()
+    merged_groups = 0
+
+    for name, idxs in by_name.items():
+        if len(idxs) < 2:
+            continue
+        sets = {i: set(entries[i]["path"]) for i in idxs}
+        parent = {i: i for i in idxs}
+
+        def find(x):
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        for pos, i in enumerate(idxs):
+            for j in idxs[pos + 1:]:
+                if (_path_coverage(sets[i], sets[j], neighbors) >= 0.8
+                        and _path_coverage(sets[j], sets[i], neighbors) >= 0.8):
+                    parent[find(i)] = find(j)
+        clusters = {}
+        for i in idxs:
+            clusters.setdefault(find(i), []).append(i)
+
+        for cluster in clusters.values():
+            if len(cluster) < 2:
+                continue
+            cluster_sets = [sets[i] for i in cluster]
+            union_set = set().union(*cluster_sets)
+            # 接合ヘックス: 別名の路線とも共有しているヘックス
+            junction = {
+                h for h in union_set
+                if len(hex_names.get(h, ())) >= 2
+            }
+            # 帯: 経路同士の間にあるヘックス (2つ以上の経路に隣接) も含める
+            band = set(union_set)
+            adj_count = Counter()
+            for s in cluster_sets:
+                for h in _dilated(s, neighbors) - s:
+                    adj_count[h] += 1
+            band.update(h for h, c in adj_count.items() if c >= 2)
+            thin = thin_hex_set(band, neighbors, protected=frozenset(junction))
+            thin |= junction
+            chain = _join_segments(build_segments(thin, neighbors))
+            if chain is None or len(chain) < 2:
+                continue
+            if not junction <= set(chain):
+                continue
+            if not union_set <= _dilated(set(chain), neighbors):
+                continue
+            chain = straighten_corridor(
+                chain, hex_by_id, rc_to_id, neighbors,
+                keep_hexes=frozenset(junction), parity=parity)
+            if not junction <= set(chain):
+                continue
+            first = entries[cluster[0]]
+            new_entry = {"name": name, "path": chain}
+            if "type" in first:
+                new_entry["type"] = first["type"]
+            replaced[cluster[0]] = new_entry
+            dropped.update(cluster[1:])
+            merged_groups += 1
+
+    out = []
+    for idx, e in enumerate(entries):
+        if idx in dropped:
+            continue
+        out.append(replaced.get(idx, e))
+    return out, merged_groups
+
+
 def integrate_detected_roads(existing_entries, det_kokudo, det_other, neighbors, hex_by_id, tol):
     """既存路線は欠損させず、画像検出ヘックスを取り込む。
     - 既存路線: 各経路を個別に直線化するだけ (端点と、他の路線と共有する分岐点は必ず経由)
@@ -827,6 +1081,12 @@ class HexEditor(tk.Tk):
         self.indiv_river_label.pack(anchor="w")
 
         ttk.Separator(tab_road).pack(fill="x", pady=10)
+        ttk.Label(tab_road, text="直線化・単線化 (同名の平行な重複路線を中心線1本にまとめ、全路線を元の経路から1ヘックス以内の回廊で直線化します。分岐・合流ヘックスは保持し、接合が崩れる場合は実行しません)",
+                  wraplength=300).pack(anchor="w")
+        ttk.Button(tab_road, text="直線化・単線化",
+                   command=self.simplify_roads).pack(anchor="w", pady=(4, 0))
+        self.simplify_label = ttk.Label(tab_road, text="")
+        self.simplify_label.pack(anchor="w")
         ttk.Label(tab_road, text="線形の自動補正 (ヘックス間接続のみ: パス内の隙間を補完し、同名セグメントの端点が2ヘックス以内なら結合します)",
                   wraplength=300).pack(anchor="w")
         ttk.Button(tab_road, text="ヘックス間接続を自動補正",
@@ -1917,6 +2177,78 @@ class HexEditor(tk.Tk):
         self._manual_backup.clear()
         self.selected_line = None
         self.correct_label.config(text="")
+        self.redraw()
+
+    # ------------------------------------------------------------ 直線化・単線化
+    def simplify_roads(self):
+        """平行重複を単線化し、全路線を回廊付き直線化する。
+        分岐・合流ヘックス (複数路線が共有) は必ず残し、処理後に
+        隣接と接合を検証して、崩れる場合は何も変更しない"""
+        if not self.data:
+            return
+        roads = self.data["roads"]
+        rc_to_id = {(h["row"], h["col"]): hid
+                    for hid, h in self.hex_by_id.items()}
+        hex_names = {}
+        for r in roads:
+            for h in r["path"]:
+                hex_names.setdefault(h, set()).add(r["name"])
+        before_n = len(roads)
+        before_hex = sum(len(r["path"]) for r in roads)
+
+        parity = detect_cube_parity(self.hex_by_id, self.neighbors)
+        merged_roads, groups = merge_parallel_routes(
+            roads, self.neighbors, self.hex_by_id, rc_to_id, hex_names,
+            parity=parity)
+
+        # 直線化では、分岐・合流ヘックスを必ず経由させる
+        hex_names2 = {}
+        for r in merged_roads:
+            for h in r["path"]:
+                hex_names2.setdefault(h, set()).add(r["name"])
+        keep = {h for h, ns in hex_names2.items() if len(ns) >= 2}
+        new_roads = []
+        for r in merged_roads:
+            entry = dict(r)
+            entry["path"] = straighten_corridor(
+                r["path"], self.hex_by_id, rc_to_id, self.neighbors,
+                keep_hexes=frozenset(keep), parity=parity)
+            new_roads.append(entry)
+
+        # 検証: 元々あった非隣接ステップ (元データの隙間) 以外に
+        # 新しい非隣接ステップが増えていないことと、元の分岐・合流
+        # ヘックスに元の路線名が全て残っていること
+        orig_gaps = set()
+        for r in roads:
+            for a, b in zip(r["path"], r["path"][1:]):
+                if b not in self.neighbors.get(a, []):
+                    orig_gaps.add((a, b) if a < b else (b, a))
+        ok = all(
+            r["path"] and all(
+                b in self.neighbors.get(a, [])
+                or ((a, b) if a < b else (b, a)) in orig_gaps
+                for a, b in zip(r["path"], r["path"][1:]))
+            for r in new_roads)
+        if ok:
+            after_names = {}
+            for r in new_roads:
+                for h in r["path"]:
+                    after_names.setdefault(h, set()).add(r["name"])
+            for h, ns in hex_names.items():
+                if len(ns) >= 2 and not ns <= after_names.get(h, set()):
+                    ok = False
+                    break
+        if not ok:
+            self.simplify_label.config(
+                text="直線化・単線化: 接合が崩れるため中止しました (変更なし)")
+            return
+        self.data["roads"] = new_roads
+        self._manual_backup.clear()
+        self.selected_line = None
+        after_hex = sum(len(r["path"]) for r in new_roads)
+        self.simplify_label.config(
+            text=f"直線化・単線化 完了: 路線 {before_n}→{len(new_roads)} 本 "
+                 f"(単線化 {groups} 組) / 経由ヘックス {before_hex}→{after_hex}")
         self.redraw()
 
     # ------------------------------------------------------------ 線形の自動補正
