@@ -157,6 +157,13 @@ AIRPORT_RANK_LABEL = {6: "空港のみ", 5: "共用空港以上", 4: "自衛隊�
                       3: "民間飛行場以上", 2: "水上飛行場以上",
                       1: "グライダー場以上", 0: "全て (ヘリポート含む)"}
 
+# 港の種別 (港湾法) の格付け (大きいほど格付けが高い)
+PORT_RANK = {"国際戦略港湾": 5, "国際拠点港湾": 4, "重要港湾": 3,
+             "地方港湾": 2, "56条港湾": 1}
+PORT_RANK_LABEL = {5: "国際戦略港湾のみ", 4: "国際拠点港湾以上",
+                   3: "重要港湾以上", 2: "地方港湾以上",
+                   1: "全て (56条港湾含む)"}
+
 
 def road_grade(name):
     """名前から等級を推定する (type の無い旧ファイル用)"""
@@ -1022,6 +1029,8 @@ class HexEditor(tk.Tk):
         self.cities = []               # city.json (都市) 座標正規化済み
         self.ports_src = []            # port.json (港) 座標正規化済み
         self.airports_src = []         # airport.json (空港) 座標正規化済み
+        self.ports = []                # 手動登録した港 [{"name": str, "hex_id": int}]
+        self._place_listboxes = {}     # ポップアップ表示中の空港/港リスト (kind -> Listbox)
         self.selected_line = None      # ("road"|"river", index)
         self._drag_point = None        # (kind, index, path_index) ドラッグ中の経路点
         self._drag_xy = None           # ドラッグ中のマウス位置 (画面座標)
@@ -1140,7 +1149,7 @@ class HexEditor(tk.Tk):
         self.show_towns = tk.BooleanVar(value=True)
         ttk.Checkbutton(tab_town, text="市町村を表示", variable=self.show_towns,
                         command=self.redraw).pack(anchor="w", pady=(6, 0))
-        ttk.Label(tab_town, text="人口の下限 (スライダーは対数・無段階)").pack(anchor="w", pady=(6, 0))
+        ttk.Label(tab_town, text="人口の下限").pack(anchor="w", pady=(6, 0))
         self.pop_slider = tk.DoubleVar(value=0.0)
         ttk.Scale(tab_town, from_=0, to=100, variable=self.pop_slider,
                   command=lambda _v: self.redraw()).pack(fill="x")
@@ -1151,8 +1160,6 @@ class HexEditor(tk.Tk):
         ttk.Button(row, text="適用", command=self.apply_pop_entry).pack(side="left", padx=(4, 0))
         self.pop_count_label = ttk.Label(tab_town, text="")
         self.pop_count_label.pack(anchor="w", pady=(4, 0))
-        ttk.Label(tab_town, text="目安: 右へ動かすと 1万人→10万人→100万人以上",
-                  wraplength=300).pack(anchor="w")
         self.show_town_names = tk.BooleanVar(value=True)
         ttk.Checkbutton(tab_town, text="市町村名を表示", variable=self.show_town_names,
                         command=self.redraw).pack(anchor="w", pady=(8, 0))
@@ -1160,14 +1167,12 @@ class HexEditor(tk.Tk):
                    command=self.pick_towns).pack(anchor="w", pady=(8, 0))
         self.indiv_town_label = ttk.Label(tab_town, text="個別追加: 0件")
         self.indiv_town_label.pack(anchor="w")
-        ttk.Label(tab_town, text="※個別追加した市町村は人口の下限に関係なく表示されます",
-                  wraplength=300).pack(anchor="w", pady=(4, 0))
         ttk.Separator(tab_town).pack(fill="x", pady=10)
         ttk.Label(tab_town, text="空港").pack(anchor="w")
         self.show_airports_poi = tk.BooleanVar(value=True)
         ttk.Checkbutton(tab_town, text="空港を表示する", variable=self.show_airports_poi,
                         command=self.redraw).pack(anchor="w", pady=(4, 0))
-        ttk.Label(tab_town, text="空港の種類 (規格の高い順に絞り込み)").pack(anchor="w")
+        ttk.Label(tab_town, text="空港の種類").pack(anchor="w")
         self.airport_rank = tk.DoubleVar(value=5)
         ttk.Scale(tab_town, from_=0, to=6, variable=self.airport_rank,
                   command=self._on_airport_rank).pack(fill="x")
@@ -1175,17 +1180,23 @@ class HexEditor(tk.Tk):
         self.airport_rank_label.pack(anchor="w")
         ttk.Button(tab_town, text="選択中のヘックスに空港を追加…",
                    command=self.add_airport).pack(anchor="w", pady=(4, 0))
-        self.airport_list = tk.Listbox(tab_town, height=5, width=34)
-        self.airport_list.pack(anchor="w", fill="x", pady=(4, 0))
-        ttk.Button(tab_town, text="選択した空港を削除",
-                   command=self.delete_airport).pack(anchor="w")
+        ttk.Button(tab_town, text="空港リスト…",
+                   command=lambda: self._open_place_list("airport")).pack(anchor="w", pady=(4, 0))
         ttk.Separator(tab_town).pack(fill="x", pady=10)
         ttk.Label(tab_town, text="港").pack(anchor="w")
         self.show_ports = tk.BooleanVar(value=False)
         ttk.Checkbutton(tab_town, text="港を表示する", variable=self.show_ports,
                         command=self.redraw).pack(anchor="w", pady=(4, 0))
-        self.port_count_label = ttk.Label(tab_town, text="")
-        self.port_count_label.pack(anchor="w")
+        ttk.Label(tab_town, text="港の種類").pack(anchor="w")
+        self.port_rank = tk.DoubleVar(value=3)
+        ttk.Scale(tab_town, from_=1, to=5, variable=self.port_rank,
+                  command=self._on_port_rank).pack(fill="x")
+        self.port_rank_label = ttk.Label(tab_town, text="")
+        self.port_rank_label.pack(anchor="w")
+        ttk.Button(tab_town, text="選択中のヘックスに港を追加…",
+                   command=self.add_port).pack(anchor="w", pady=(4, 0))
+        ttk.Button(tab_town, text="港リスト…",
+                   command=lambda: self._open_place_list("port")).pack(anchor="w", pady=(4, 0))
 
         # --- 地形・線形編集タブ
         ttk.Label(tab_edit, text="操作モード").pack(anchor="w", pady=(6, 0))
@@ -1382,9 +1393,11 @@ class HexEditor(tk.Tk):
         self.airports = [{"name": a.get("name", ""), "hex_id": a.get("hex_id")}
                          for a in (data.get("airports") or [])]
         self._refresh_airport_list()
-        saved = data.get("towns") or []
-        if saved and self.towns_all:
-            self.indiv_towns = {t["jiscode"] for t in saved}
+        self.ports = [{"name": p.get("name", ""), "hex_id": p.get("hex_id")}
+                      for p in (data.get("ports") or [])]
+        self._refresh_place_list("port")
+        # ファイルに保存されていた市町村は通常の市町村として扱う
+        # (個別追加には入れない: 入れると人口の下限で絞り込めなくなる)
         label = os.path.basename(path) if path else ""
         if getattr(self, "_filled_count", 0):
             label += f"  (fill自動生成 {self._filled_count} 件 → 16384ヘックス)"
@@ -1395,8 +1408,6 @@ class HexEditor(tk.Tk):
 
     def set_town_data(self, towns):
         self.towns_all = towns
-        if self.data and self.data.get("towns"):
-            self.indiv_towns = {t["jiscode"] for t in self.data["towns"]}
         self._update_towns_in_map()
         self._update_indiv_labels()
 
@@ -1551,10 +1562,16 @@ class HexEditor(tk.Tk):
         return [e for e in self._pois_in_view(self.airports_src)
                 if AIRPORT_RANK.get(e.get("type"), 0) >= rmin]
 
+    def _on_port_rank(self, _v=None):
+        self.port_rank.set(int(round(self.port_rank.get())))
+        self.redraw()
+
     def visible_port_pois(self):
         if not self.show_ports.get():
             return []
-        return self._pois_in_view(self.ports_src)
+        rmin = int(round(self.port_rank.get()))
+        return [e for e in self._pois_in_view(self.ports_src)
+                if PORT_RANK.get(e.get("type"), 1) >= rmin]
 
     def extended_path(self, kind, entry, idx=None):
         """端点が表示中の別系統の経路ヘックスに隣接していれば、そのヘックスまで延長した経路 (描画用)。
@@ -1905,6 +1922,17 @@ class HexEditor(tk.Tk):
                 c.create_text(sx + r_px * 0.85, sy, text=e["name"], anchor="w",
                               font=("Meiryo", max(6, int(r_px * 0.5)), "bold"),
                               fill=blend("#14406b", a_towns))
+        # 手動登録した港: ヘックス中央に表示
+        for p in self.ports:
+            hx = self.hex_by_id.get(p["hex_id"])
+            if hx is None or hx.get("terrain") == "fill":
+                continue
+            sx, sy = self.to_screen(hx["center_x"], hx["center_y"])
+            self._draw_port_icon(sx, sy, r_px)
+            if r_px >= 8:
+                c.create_text(sx + r_px * 0.85, sy, text=p["name"], anchor="w",
+                              font=("Meiryo", max(6, int(r_px * 0.5)), "bold"),
+                              fill=blend("#14406b", a_towns))
         port_pois = self.visible_port_pois()
         for e in port_pois:
             sx, sy = self.to_screen(e["x"], e["y"])
@@ -1916,7 +1944,9 @@ class HexEditor(tk.Tk):
         rmin = int(round(self.airport_rank.get()))
         self.airport_rank_label.config(
             text=f"{AIRPORT_RANK_LABEL[rmin]} (表示 {len(airport_pois)} 件)")
-        self.port_count_label.config(text=f"表示 {len(port_pois)} 件")
+        prmin = int(round(self.port_rank.get()))
+        self.port_rank_label.config(
+            text=f"{PORT_RANK_LABEL[prmin]} (表示 {len(port_pois)} 件)")
         # 選択中の線形 (線形編集モード): ハンドル表示
         if self.mode.get() == "line" and self.selected_line:
             kind, idx = self.selected_line
@@ -2068,14 +2098,55 @@ class HexEditor(tk.Tk):
                             c.create_rectangle(wx, wy, wx + 1.6, wy + 1.6, fill=win_color, outline="")
         c.create_line(sx - 1.15 * u, base, sx + 1.25 * u, base, fill=color, width=max(1, int(u * 0.14)))
 
-    # ------------------------------------------------------------ 空港
+    # ------------------------------------------------------------ 空港・港 (手動登録)
     def _refresh_airport_list(self):
-        lb = getattr(self, "airport_list", None)
+        self._refresh_place_list("airport")
+
+    def _refresh_place_list(self, kind):
+        """ポップアップの空港/港リストが開いていれば表示を更新する"""
+        lb = self._place_listboxes.get(kind)
         if lb is None:
             return
-        lb.delete(0, "end")
-        for a in self.airports:
-            lb.insert("end", f"{a['name']} (hex {a['hex_id']})")
+        try:
+            lb.delete(0, "end")
+            for a in (self.airports if kind == "airport" else self.ports):
+                lb.insert("end", f"{a['name']} (hex {a['hex_id']})")
+        except tk.TclError:
+            self._place_listboxes.pop(kind, None)
+
+    def _open_place_list(self, kind):
+        """手動登録した空港/港の一覧ポップアップ (個別削除つき)"""
+        label = "空港" if kind == "airport" else "港"
+        win = tk.Toplevel(self)
+        win.title(f"{label}リスト")
+        win.geometry("340x300")
+        win.transient(self)
+        lb = tk.Listbox(win, width=40)
+        lb.pack(fill="both", expand=True, padx=8, pady=8)
+        self._place_listboxes[kind] = lb
+        self._refresh_place_list(kind)
+
+        def do_delete():
+            sel = lb.curselection()
+            if not sel:
+                messagebox.showwarning(f"{label}の削除",
+                                       f"リストで削除する{label}を選択してください",
+                                       parent=win)
+                return
+            items = self.airports if kind == "airport" else self.ports
+            del items[sel[0]]
+            self._refresh_place_list(kind)
+            self.redraw()
+
+        ttk.Button(win, text=f"選択した{label}を削除",
+                   command=do_delete).pack(anchor="w", padx=8, pady=(0, 4))
+        ttk.Button(win, text="閉じる",
+                   command=win.destroy).pack(anchor="w", padx=8, pady=(0, 8))
+
+        def on_close():
+            self._place_listboxes.pop(kind, None)
+            win.destroy()
+        win.protocol("WM_DELETE_WINDOW", on_close)
 
     def add_airport(self):
         if not self.data:
@@ -2107,16 +2178,31 @@ class HexEditor(tk.Tk):
         self._refresh_airport_list()
         self.redraw()
 
-    def delete_airport(self):
-        lb = getattr(self, "airport_list", None)
-        if lb is None:
+    def add_port(self):
+        if not self.data:
             return
-        sel = lb.curselection()
-        if not sel:
-            messagebox.showwarning("空港の削除", "リストで削除する空港を選択してください")
+        if self.selected_hex is None or self.selected_hex not in self.hex_by_id:
+            messagebox.showwarning("港の追加", "先にマップでヘックスを選択してください")
             return
-        del self.airports[sel[0]]
-        self._refresh_airport_list()
+        hx = self.hex_by_id[self.selected_hex]
+        if hx.get("terrain") == "fill":
+            messagebox.showwarning("港の追加", "fill のヘックスには港を追加できません")
+            return
+        if any(p["hex_id"] == self.selected_hex for p in self.ports):
+            messagebox.showwarning("港の追加", "このヘックスには既に港があります")
+            return
+        name = None
+        while name is None:
+            v = simpledialog.askstring("港の追加", "港の名称を入力してください (必須)",
+                                       parent=self)
+            if v is None:
+                return  # キャンセル
+            if v.strip():
+                name = v.strip()
+            else:
+                messagebox.showwarning("港の追加", "名称は必須です。入力してください")
+        self.ports.append({"name": name, "hex_id": self.selected_hex})
+        self._refresh_place_list("port")
         self.redraw()
 
     def apply_pop_entry(self):
@@ -2820,9 +2906,10 @@ class HexEditor(tk.Tk):
                 continue
             used_hex.add(hid)
             airports_out.append({"name": e["name"], "hex_id": hid})
-        # 港: 表示中のものを ports に追加
-        ports_out = []
-        seen_port = set()
+        # 港: 手動登録分 + 表示中の port.json 分
+        ports_out = [{"name": p["name"], "hex_id": p["hex_id"]}
+                     for p in self.ports]
+        seen_port = {(p["name"], p["hex_id"]) for p in ports_out}
         for e in self.visible_port_pois():
             hid = find_hex_id(e["x"], e["y"], hexes)
             if hid is None or (e["name"], hid) in seen_port:
