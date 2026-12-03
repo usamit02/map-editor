@@ -1031,6 +1031,7 @@ class HexEditor(tk.Tk):
         self.airports_src = []         # airport.json (空港) 座標正規化済み
         self.ports = []                # 手動登録した港 [{"name": str, "hex_id": int}]
         self._place_listboxes = {}     # ポップアップ表示中の空港/港リスト (kind -> Listbox)
+        self.map_cfg = {}              # .hexmap から読み込んだマップ設定 (name/cities/gold)
         self.selected_line = None      # ("road"|"river", index)
         self._drag_point = None        # (kind, index, path_index) ドラッグ中の経路点
         self._drag_xy = None           # ドラッグ中のマウス位置 (画面座標)
@@ -1069,7 +1070,7 @@ class HexEditor(tk.Tk):
     def _build_ui(self):
         top = ttk.Frame(self)
         top.pack(side="top", fill="x", padx=6, pady=4)
-        ttk.Button(top, text="hex.json を開く", command=self.open_hex).pack(side="left")
+        ttk.Button(top, text="ヘックスマップを開く", command=self.open_hex).pack(side="left")
         ttk.Button(top, text="名前を付けて保存", command=self.save_as).pack(side="left", padx=(12, 0))
         ttk.Button(top, text="全体表示", command=self.fit_view).pack(side="left", padx=(12, 0))
         ttk.Button(top, text="拡大", command=lambda: self.set_zoom(self.zoom * 1.25)).pack(side="left", padx=(4, 0))
@@ -1365,12 +1366,25 @@ class HexEditor(tk.Tk):
         return out
 
     def open_hex(self):
-        p = filedialog.askopenfilename(filetypes=[("JSON", "*.json")])
+        p = filedialog.askopenfilename(
+            filetypes=[("ヘックスマップ", "*.hexmap *.json"),
+                       ("JSON", "*.json"), ("全てのファイル", "*.*")])
         if p:
             self.set_hex_data(load_json(p), p)
 
     def set_hex_data(self, data, path=""):
         self._hex_path = path
+        # .hexmap の場合はマップ設定 (マップ名・首都・初期資金) も保持する
+        mc = {}
+        if data.get("name"):
+            mc["name"] = data["name"]
+        if isinstance(data.get("cities"), dict):
+            mc["p"] = data["cities"].get("p", "")
+            mc["e"] = data["cities"].get("e", "")
+        if isinstance(data.get("gold"), dict):
+            mc["gold_p"] = data["gold"].get("p", 2000)
+            mc["gold_e"] = data["gold"].get("e", 2000)
+        self.map_cfg = mc
         set_geometry(detect_diameter(data["hexes"], data.get("settings") or {}))
         self._filled_count = fill_missing_hexes(data)
         self.data = data
@@ -1682,7 +1696,7 @@ class HexEditor(tk.Tk):
         c = self.canvas
         c.delete("all")
         if not self.data:
-            self.status.config(text="hex.json を開いてください (同じフォルダにあれば自動で読みます)")
+            self.status.config(text="ヘックスマップを開いてください (同じフォルダにあれば自動で読みます)")
             return
         s = self.base_scale * self.zoom
         r_px = HEX_R * s
@@ -2872,15 +2886,20 @@ class HexEditor(tk.Tk):
         win.title("マップ設定")
         win.transient(self)
         result = {}
-        default_name = ""
-        if getattr(self, "_hex_path", ""):
+        # .hexmap から読み込んだマップ設定があれば、それを初期値として表示する
+        mc = getattr(self, "map_cfg", {}) or {}
+        default_name = mc.get("name", "")
+        if not default_name and getattr(self, "_hex_path", ""):
             default_name = os.path.splitext(os.path.basename(self._hex_path))[0]
         name_var = tk.StringVar(value=default_name)
-        p_var = tk.StringVar(value=town_names[0] if town_names else "")
-        e_var = tk.StringVar(
-            value=town_names[1] if len(town_names) > 1 else town_names[0])
-        gp_var = tk.StringVar(value="2000")
-        ge_var = tk.StringVar(value="2000")
+        p0 = mc.get("p") if mc.get("p") in town_names else (
+            town_names[0] if town_names else "")
+        e0 = mc.get("e") if mc.get("e") in town_names else (
+            town_names[1] if len(town_names) > 1 else town_names[0])
+        p_var = tk.StringVar(value=p0)
+        e_var = tk.StringVar(value=e0)
+        gp_var = tk.StringVar(value=str(mc.get("gold_p", 2000)))
+        ge_var = tk.StringVar(value=str(mc.get("gold_e", 2000)))
         rows = [("マップ名", ttk.Entry(win, textvariable=name_var, width=32)),
                 ("プレイヤーの首都", ttk.Combobox(
                     win, textvariable=p_var, values=town_names,
@@ -2985,6 +3004,7 @@ class HexEditor(tk.Tk):
             return
         p = filedialog.asksaveasfilename(
             defaultextension=".hexmap",
+            initialfile=f"{cfg['name']}.hexmap",
             filetypes=[("ヘックスマップ", "*.hexmap"), ("JSON", "*.json")],
             title="編集結果を .hexmap 形式で保存")
         if not p:
