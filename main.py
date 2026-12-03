@@ -1081,7 +1081,7 @@ class HexEditor(tk.Tk):
         self.indiv_river_label.pack(anchor="w")
 
         ttk.Separator(tab_road).pack(fill="x", pady=10)
-        ttk.Label(tab_road, text="直線化・単線化 (同名の平行な重複路線を中心線1本にまとめ、全路線を元の経路から1ヘックス以内の回廊で直線化します。分岐・合流ヘックスは保持し、接合が崩れる場合は実行しません)",
+        ttk.Label(tab_road, text="直線化・単線化 (道路と河川に適用。同名の平行な重複を中心線1本にまとめ、全線を元の経路から1ヘックス以内の回廊で直線化します。分岐・合流ヘックスは保持し、接合が崩れる側は実行しません)",
                   wraplength=300).pack(anchor="w")
         ttk.Button(tab_road, text="直線化・単線化",
                    command=self.simplify_roads).pack(anchor="w", pady=(4, 0))
@@ -2181,45 +2181,70 @@ class HexEditor(tk.Tk):
 
     # ------------------------------------------------------------ 直線化・単線化
     def simplify_roads(self):
-        """平行重複を単線化し、全路線を回廊付き直線化する。
-        分岐・合流ヘックス (複数路線が共有) は必ず残し、処理後に
-        隣接と接合を検証して、崩れる場合は何も変更しない"""
+        """道路と河川の両方に、単線化と回廊付き直線化を適用する。
+        分岐・合流ヘックス (同種の複数線が共有) は必ず残し、処理後に
+        隣接と接合を検証して、崩れる側は変更しない"""
         if not self.data:
             return
-        roads = self.data["roads"]
         rc_to_id = {(h["row"], h["col"]): hid
                     for hid, h in self.hex_by_id.items()}
+        parity = detect_cube_parity(self.hex_by_id, self.neighbors)
+        reports = []
+        changed = False
+        for kind, key in (("道路", "roads"), ("河川", "rivers")):
+            entries = self.data.get(key) or []
+            if not entries:
+                continue
+            new_entries, groups, ok = self._simplify_entries(
+                entries, rc_to_id, parity)
+            if not ok:
+                reports.append(f"{kind}は接合が崩れるため中止 (変更なし)")
+                continue
+            before_hex = sum(len(e["path"]) for e in entries)
+            after_hex = sum(len(e["path"]) for e in new_entries)
+            self.data[key] = new_entries
+            changed = True
+            reports.append(
+                f"{kind} {len(entries)}→{len(new_entries)} 本 "
+                f"(単線化 {groups} 組) / 経由ヘックス {before_hex}→{after_hex}")
+        if changed:
+            self._manual_backup.clear()
+            self.selected_line = None
+            self.redraw()
+        if reports:
+            self.simplify_label.config(
+                text="直線化・単線化: " + " / ".join(reports))
+
+    def _simplify_entries(self, entries, rc_to_id, parity):
+        """1レイヤー分の単線化+直線化。戻り値: (new_entries, 単線化組数, ok)"""
         hex_names = {}
-        for r in roads:
+        for r in entries:
             for h in r["path"]:
                 hex_names.setdefault(h, set()).add(r["name"])
-        before_n = len(roads)
-        before_hex = sum(len(r["path"]) for r in roads)
 
-        parity = detect_cube_parity(self.hex_by_id, self.neighbors)
-        merged_roads, groups = merge_parallel_routes(
-            roads, self.neighbors, self.hex_by_id, rc_to_id, hex_names,
+        merged, groups = merge_parallel_routes(
+            entries, self.neighbors, self.hex_by_id, rc_to_id, hex_names,
             parity=parity)
 
         # 直線化では、分岐・合流ヘックスを必ず経由させる
         hex_names2 = {}
-        for r in merged_roads:
+        for r in merged:
             for h in r["path"]:
                 hex_names2.setdefault(h, set()).add(r["name"])
         keep = {h for h, ns in hex_names2.items() if len(ns) >= 2}
-        new_roads = []
-        for r in merged_roads:
+        new_entries = []
+        for r in merged:
             entry = dict(r)
             entry["path"] = straighten_corridor(
                 r["path"], self.hex_by_id, rc_to_id, self.neighbors,
                 keep_hexes=frozenset(keep), parity=parity)
-            new_roads.append(entry)
+            new_entries.append(entry)
 
         # 検証: 元々あった非隣接ステップ (元データの隙間) 以外に
         # 新しい非隣接ステップが増えていないことと、元の分岐・合流
-        # ヘックスに元の路線名が全て残っていること
+        # ヘックスに元の名前が全て残っていること
         orig_gaps = set()
-        for r in roads:
+        for r in entries:
             for a, b in zip(r["path"], r["path"][1:]):
                 if b not in self.neighbors.get(a, []):
                     orig_gaps.add((a, b) if a < b else (b, a))
@@ -2228,28 +2253,17 @@ class HexEditor(tk.Tk):
                 b in self.neighbors.get(a, [])
                 or ((a, b) if a < b else (b, a)) in orig_gaps
                 for a, b in zip(r["path"], r["path"][1:]))
-            for r in new_roads)
+            for r in new_entries)
         if ok:
             after_names = {}
-            for r in new_roads:
+            for r in new_entries:
                 for h in r["path"]:
                     after_names.setdefault(h, set()).add(r["name"])
             for h, ns in hex_names.items():
                 if len(ns) >= 2 and not ns <= after_names.get(h, set()):
                     ok = False
                     break
-        if not ok:
-            self.simplify_label.config(
-                text="直線化・単線化: 接合が崩れるため中止しました (変更なし)")
-            return
-        self.data["roads"] = new_roads
-        self._manual_backup.clear()
-        self.selected_line = None
-        after_hex = sum(len(r["path"]) for r in new_roads)
-        self.simplify_label.config(
-            text=f"直線化・単線化 完了: 路線 {before_n}→{len(new_roads)} 本 "
-                 f"(単線化 {groups} 組) / 経由ヘックス {before_hex}→{after_hex}")
-        self.redraw()
+        return new_entries, groups, ok
 
     # ------------------------------------------------------------ 線形の自動補正
     def auto_correct_lines(self):
