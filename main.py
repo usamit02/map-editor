@@ -997,6 +997,7 @@ class HexEditor(tk.Tk):
         self._manual_backup = {}       # {(kind, index): 元の path} 手動編集の取消用
         self._undo_stack = []          # 線形編集の Undo 履歴 (最大5回分)
         self._redo_stack = []          # 線形編集の Redo 履歴
+        self._edit_groups = []         # 1回の編集で触った (kind, index) の集合 (同期リセット用)
 
         # 補助画像
         self._font_cache = {}
@@ -2010,11 +2011,15 @@ class HexEditor(tk.Tk):
             entry = self.data["roads" if kind == "road" else "rivers"][idx]
             path = entry["path"]
             new_hex = self.hex_at(e.x, e.y)
+            old_hex = path[pi]
+            acted = []
+            sync_touched = []
 
             def backup():
                 if (kind, idx) not in self._manual_backup:
                     self._manual_backup[(kind, idx)] = list(path)
                 self._push_undo()
+                acted.append(True)
 
             def cleanup():
                 # 削除・移動で生じた連続重複を取り除く
@@ -2025,12 +2030,13 @@ class HexEditor(tk.Tk):
                     else:
                         i += 1
 
-            if new_hex is not None and new_hex == path[pi]:
+            if new_hex is not None and new_hex == old_hex:
                 # 同じヘックスで離した = クリックとみなし、その経路点を削除する
                 if len(path) > 2:
                     backup()
                     del path[pi]
                     cleanup()
+                    sync_touched += self._sync_delete_vertex(kind, idx, old_hex)
                     self._show_line_info(kind, idx)
             elif new_hex is not None and new_hex in path:
                 occ = [j for j, h in enumerate(path) if h == new_hex and j != pi]
@@ -2041,6 +2047,7 @@ class HexEditor(tk.Tk):
                         backup()
                         del path[pi]
                         cleanup()
+                        sync_touched += self._sync_delete_vertex(kind, idx, old_hex)
                         self._show_line_info(kind, idx)
                 else:
                     # 既に経路にあるヘックスへ落とした場合は、元の出現を消して移動する
@@ -2050,12 +2057,20 @@ class HexEditor(tk.Tk):
                         pi -= 1
                     path[pi] = new_hex
                     cleanup()
+                    sync_touched += self._sync_move_vertex(kind, idx, old_hex, new_hex)
                     self._show_line_info(kind, idx)
             elif new_hex is not None:
                 backup()
                 path[pi] = new_hex
                 cleanup()
+                sync_touched += self._sync_move_vertex(kind, idx, old_hex, new_hex)
                 self._show_line_info(kind, idx)
+            if acted:
+                self._record_edit_group(kind, idx, sync_touched)
+                if sync_touched:
+                    self._show_line_info(kind, idx)
+                    self.info.insert(
+                        "end", f"\n同名の別エントリ {len(sync_touched)} 件にも同期しました")
             self._drag_point = None
             self._drag_xy = None
             self.redraw()
@@ -2148,9 +2163,11 @@ class HexEditor(tk.Tk):
             if (kind, idx) not in self._manual_backup:
                 self._manual_backup[(kind, idx)] = list(path)
             self._push_undo()
+            sync_touched = []
             if hid in path:
                 if len(path) > 2:
                     path.remove(hid)
+                    sync_touched = self._sync_delete_vertex(kind, idx, hid)
             else:
                 best_pos, best_len = len(path), None
                 for pos in range(0, len(path) + 1):
@@ -2159,7 +2176,11 @@ class HexEditor(tk.Tk):
                     if best_len is None or L < best_len:
                         best_pos, best_len = pos, L
                 path.insert(best_pos, hid)
+            self._record_edit_group(kind, idx, sync_touched)
             self._show_line_info(kind, idx)
+            if sync_touched:
+                self.info.insert(
+                    "end", f"\n同名の別エントリ {len(sync_touched)} 件にも同期しました")
             self.redraw()
 
     def _hex_dist(self, a, b):
@@ -2173,7 +2194,8 @@ class HexEditor(tk.Tk):
                                 f" (経路 {len(entry['path'])} ヘックス)\n"
                                 "白い点をドラッグ: その経路点を別ヘックスへ移動 (経路にあるヘックスへも移動可)\n"
                                 "白い点をクリック、または隣の点の上へドラッグ: その経路点を削除して直線的につなぐ\n"
-                                "ヘックスをクリック: 経路に追加 / 経路上のヘックスは削除")
+                                "ヘックスをクリック: 経路に追加 / 経路上のヘックスは削除\n"
+                                "頂点の削除・移動は同名の別エントリにも同期します (別エントリ側で端点の点は除く)")
 
     # ------------------------------------------------------------ 線形編集の Undo/Redo
     def _snapshot_lines(self):
@@ -2215,6 +2237,8 @@ class HexEditor(tk.Tk):
         if hasattr(self, "_undo_stack"):
             self._undo_stack.clear()
             self._redo_stack.clear()
+        if hasattr(self, "_edit_groups"):
+            self._edit_groups.clear()
         self._refresh_undo_buttons()
 
     def _refresh_undo_buttons(self):
@@ -2227,13 +2251,86 @@ class HexEditor(tk.Tk):
         self.undo_label.config(
             text=f"Undo {len(self._undo_stack)} 回 / Redo {len(self._redo_stack)} 回")
 
+    # ------------------------------------------------------------ 同名エントリへの同期編集
+    def _record_edit_group(self, kind, idx, sync_touched):
+        """1回の編集で触ったエントリ集合を記録する (リセット時に一緒に
+        戻すため)。sync_touched は同期した別エントリの index リスト"""
+        group = {(kind, idx)} | {(kind, j) for j in sync_touched}
+        self._edit_groups.append(group)
+        del self._edit_groups[:-50]
+
+    @staticmethod
+    def _dedupe_consecutive(path):
+        i = 1
+        while i < len(path):
+            if path[i] == path[i - 1]:
+                del path[i]
+            else:
+                i += 1
+
+    def _sync_delete_vertex(self, kind, idx, hex_id):
+        """頂点 hex_id の削除を、同種・同名の別エントリにも同期する。
+        別エントリ側で端点の位置にある場合は削除しない (路線が短くなる
+        のを防ぐ)。別名エントリには触らない。
+        戻り値: 同期したエントリの index リスト"""
+        entries = self.data["roads" if kind == "road" else "rivers"]
+        name = entries[idx]["name"]
+        touched = []
+        for j, e in enumerate(entries):
+            if j == idx or e["name"] != name:
+                continue
+            p = e["path"]
+            occ = [k for k, h in enumerate(p)
+                   if h == hex_id and 0 < k < len(p) - 1]
+            if not occ or len(p) - len(occ) < 2:
+                continue
+            if (kind, j) not in self._manual_backup:
+                self._manual_backup[(kind, j)] = list(p)
+            for k in reversed(occ):
+                del p[k]
+            self._dedupe_consecutive(p)
+            touched.append(j)
+        return touched
+
+    def _sync_move_vertex(self, kind, idx, old_hex, new_hex):
+        """頂点 old_hex → new_hex の移動を、同種・同名の別エントリにも
+        同期する。new_hex が既にその経路にあるエントリは触らない。
+        戻り値: 同期したエントリの index リスト"""
+        entries = self.data["roads" if kind == "road" else "rivers"]
+        name = entries[idx]["name"]
+        touched = []
+        for j, e in enumerate(entries):
+            if j == idx or e["name"] != name:
+                continue
+            p = e["path"]
+            if old_hex not in p or new_hex in p:
+                continue
+            if (kind, j) not in self._manual_backup:
+                self._manual_backup[(kind, j)] = list(p)
+            for k, h in enumerate(p):
+                if h == old_hex:
+                    p[k] = new_hex
+            self._dedupe_consecutive(p)
+            touched.append(j)
+        return touched
+
     def reset_selected_line(self):
         if not self.selected_line:
             return
         kind, idx = self.selected_line
-        if (kind, idx) in self._manual_backup:
-            self.data["roads" if kind == "road" else "rivers"][idx]["path"] = \
-                self._manual_backup.pop((kind, idx))
+        # 同期編集で一緒に変更した同名エントリもまとめて戻す
+        targets = {(kind, idx)}
+        for g in reversed(self._edit_groups):
+            if (kind, idx) in g:
+                targets = g
+                break
+        restored = False
+        for (k2, i2) in targets:
+            if (k2, i2) in self._manual_backup:
+                self.data["roads" if k2 == "road" else "rivers"][i2]["path"] = \
+                    self._manual_backup.pop((k2, i2))
+                restored = True
+        if restored:
             self._clear_history()
             self.redraw()
 
