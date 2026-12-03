@@ -129,6 +129,35 @@ def find_hex_id(x, y, hexes):
     return None
 
 
+def poi_xy(entry):
+    """拠点データ (pref/city/port/airport) の座標を EPSG:3857 で返す。
+    epsg3857 があればそれを使い、無ければ lat/lon (または epsg4326)
+    から Web メルカトル変換する。座標が無ければ None"""
+    e = entry.get("epsg3857") or {}
+    if e.get("x") is not None and e.get("y") is not None:
+        return e["x"], e["y"]
+    lat = entry.get("lat")
+    lon = entry.get("lon")
+    if lat is None or lon is None:
+        g = entry.get("epsg4326") or {}
+        lat, lon = g.get("lat"), g.get("long", g.get("lon"))
+    if lat is None or lon is None:
+        return None
+    r = 6378137.0
+    x = math.radians(lon) * r
+    y = r * math.log(math.tan(math.pi / 4 + math.radians(lat) / 2))
+    return x, y
+
+
+# 空港の種類の格付け (大きいほど規格が高い)。スライダーの下限以上を表示する
+AIRPORT_RANK = {"空港": 6, "共用空港": 5, "自衛隊・米軍基地": 4,
+                "民間飛行場": 3, "水上飛行場": 2, "グライダー場": 1,
+                "ヘリポート": 0}
+AIRPORT_RANK_LABEL = {6: "空港のみ", 5: "共用空港以上", 4: "自衛隊・米軍基地以上",
+                      3: "民間飛行場以上", 2: "水上飛行場以上",
+                      1: "グライダー場以上", 0: "全て (ヘリポート含む)"}
+
+
 def road_grade(name):
     """名前から等級を推定する (type の無い旧ファイル用)"""
     if "自動車道" in name or "高速道路" in name:
@@ -989,6 +1018,10 @@ class HexEditor(tk.Tk):
         self.indiv_towns = set()
         self.selected_hex = None
         self.airports = []             # [{"name": str, "hex_id": int}] hex.json の airports
+        self.prefs = []                # pref.json (都道府県庁所在地) 座標正規化済み
+        self.cities = []               # city.json (都市) 座標正規化済み
+        self.ports_src = []            # port.json (港) 座標正規化済み
+        self.airports_src = []         # airport.json (空港) 座標正規化済み
         self.selected_line = None      # ("road"|"river", index)
         self._drag_point = None        # (kind, index, path_index) ドラッグ中の経路点
         self._drag_xy = None           # ドラッグ中のマウス位置 (画面座標)
@@ -1028,7 +1061,6 @@ class HexEditor(tk.Tk):
         top = ttk.Frame(self)
         top.pack(side="top", fill="x", padx=6, pady=4)
         ttk.Button(top, text="hex.json を開く", command=self.open_hex).pack(side="left")
-        ttk.Button(top, text="town.json を開く", command=self.open_town).pack(side="left", padx=(4, 0))
         ttk.Button(top, text="名前を付けて保存", command=self.save_as).pack(side="left", padx=(12, 0))
         ttk.Button(top, text="全体表示", command=self.fit_view).pack(side="left", padx=(12, 0))
         ttk.Button(top, text="拡大", command=lambda: self.set_zoom(self.zoom * 1.25)).pack(side="left", padx=(4, 0))
@@ -1043,7 +1075,7 @@ class HexEditor(tk.Tk):
         nb = ttk.Notebook(left)
         nb.pack(fill="both", expand=True)
         tab_road = ttk.Frame(nb); nb.add(tab_road, text="道路・河川")
-        tab_town = ttk.Frame(nb); nb.add(tab_town, text="市町村")
+        tab_town = ttk.Frame(nb); nb.add(tab_town, text="拠点")
         tab_edit = ttk.Frame(nb); nb.add(tab_edit, text="地形・線形編集")
         tab_over = ttk.Frame(nb); nb.add(tab_over, text="タイル画像")
 
@@ -1098,7 +1130,13 @@ class HexEditor(tk.Tk):
         self.correct_label.pack(anchor="w")
 
 
-        # --- 市町村タブ
+        # --- 拠点タブ
+        self.show_prefs = tk.BooleanVar(value=False)
+        ttk.Checkbutton(tab_town, text="都道府県を表示", variable=self.show_prefs,
+                        command=self.redraw).pack(anchor="w", pady=(6, 0))
+        self.show_cities = tk.BooleanVar(value=False)
+        ttk.Checkbutton(tab_town, text="都市を表示", variable=self.show_cities,
+                        command=self.redraw).pack(anchor="w")
         self.show_towns = tk.BooleanVar(value=True)
         ttk.Checkbutton(tab_town, text="市町村を表示", variable=self.show_towns,
                         command=self.redraw).pack(anchor="w", pady=(6, 0))
@@ -1126,12 +1164,28 @@ class HexEditor(tk.Tk):
                   wraplength=300).pack(anchor="w", pady=(4, 0))
         ttk.Separator(tab_town).pack(fill="x", pady=10)
         ttk.Label(tab_town, text="空港").pack(anchor="w")
+        self.show_airports_poi = tk.BooleanVar(value=True)
+        ttk.Checkbutton(tab_town, text="空港を表示する", variable=self.show_airports_poi,
+                        command=self.redraw).pack(anchor="w", pady=(4, 0))
+        ttk.Label(tab_town, text="空港の種類 (規格の高い順に絞り込み)").pack(anchor="w")
+        self.airport_rank = tk.DoubleVar(value=5)
+        ttk.Scale(tab_town, from_=0, to=6, variable=self.airport_rank,
+                  command=self._on_airport_rank).pack(fill="x")
+        self.airport_rank_label = ttk.Label(tab_town, text="")
+        self.airport_rank_label.pack(anchor="w")
         ttk.Button(tab_town, text="選択中のヘックスに空港を追加…",
                    command=self.add_airport).pack(anchor="w", pady=(4, 0))
         self.airport_list = tk.Listbox(tab_town, height=5, width=34)
         self.airport_list.pack(anchor="w", fill="x", pady=(4, 0))
         ttk.Button(tab_town, text="選択した空港を削除",
                    command=self.delete_airport).pack(anchor="w")
+        ttk.Separator(tab_town).pack(fill="x", pady=10)
+        ttk.Label(tab_town, text="港").pack(anchor="w")
+        self.show_ports = tk.BooleanVar(value=False)
+        ttk.Checkbutton(tab_town, text="港を表示する", variable=self.show_ports,
+                        command=self.redraw).pack(anchor="w", pady=(4, 0))
+        self.port_count_label = ttk.Label(tab_town, text="")
+        self.port_count_label.pack(anchor="w")
 
         # --- 地形・線形編集タブ
         ttk.Label(tab_edit, text="操作モード").pack(anchor="w", pady=(6, 0))
@@ -1253,25 +1307,56 @@ class HexEditor(tk.Tk):
 
     # ------------------------------------------------------------ 読込
     def _autoload(self):
+        """起動時: data/ フォルダ (無ければアプリと同じフォルダ / カレント)
+        から hex.json と拠点ファイル (town/city/pref/port/airport) を自動読込"""
         here = os.path.dirname(os.path.abspath(__file__))
-        for base in (here, os.getcwd()):
-            hp = os.path.join(base, "hex.json")
-            if self.data is None and os.path.exists(hp):
-                self.set_hex_data(load_json(hp), hp)
-            tp = os.path.join(base, "town.json")
-            if not self.towns_all and os.path.exists(tp):
-                self.set_town_data(load_json(tp))
+        bases = []
+        for root in (here, os.getcwd()):
+            for sub in ("data", ""):
+                b = os.path.join(root, sub) if sub else root
+                if b not in bases:
+                    bases.append(b)
+
+        def find(name):
+            for b in bases:
+                p = os.path.join(b, name)
+                if os.path.exists(p):
+                    return p
+            return None
+
+        hp = find("hex.json")
+        if self.data is None and hp:
+            self.set_hex_data(load_json(hp), hp)
+        tp = find("town.json")
+        if not self.towns_all and tp:
+            self.set_town_data(load_json(tp))
+        self.prefs = self._load_pois(find("pref.json"))
+        self.cities = self._load_pois(find("city.json"))
+        self.ports_src = self._load_pois(find("port.json"))
+        self.airports_src = self._load_pois(find("airport.json"))
+
+    @staticmethod
+    def _load_pois(path):
+        """拠点ファイル (pref/city/port/airport) を読み、座標を EPSG:3857 の
+        x, y に正規化したエントリのリストを返す (airport.json の lat/lon 形式にも対応)"""
+        if not path:
+            return []
+        try:
+            raw = load_json(path)
+        except Exception:
+            return []
+        out = []
+        for e in raw if isinstance(raw, list) else []:
+            xy = poi_xy(e)
+            if xy is None:
+                continue
+            out.append({**e, "x": xy[0], "y": xy[1]})
+        return out
 
     def open_hex(self):
         p = filedialog.askopenfilename(filetypes=[("JSON", "*.json")])
         if p:
             self.set_hex_data(load_json(p), p)
-
-    def open_town(self):
-        p = filedialog.askopenfilename(filetypes=[("JSON", "*.json")])
-        if p:
-            self.set_town_data(load_json(p))
-            self.redraw()
 
     def set_hex_data(self, data, path=""):
         set_geometry(detect_diameter(data["hexes"], data.get("settings") or {}))
@@ -1428,6 +1513,48 @@ class HexEditor(tk.Tk):
 
     def visible_towns(self):
         return [g for g in self.town_groups if self.town_visible(g)]
+
+    # ------------------------------------------------------------ 拠点 (都道府県・都市・空港・港)
+    def _on_airport_rank(self, _v=None):
+        self.airport_rank.set(int(round(self.airport_rank.get())))
+        self.redraw()
+
+    def _view_world_rect(self):
+        """現在の表示範囲をワールド座標 (EPSG:3857) の矩形で返す"""
+        vw = max(1, self.canvas.winfo_width())
+        vh = max(1, self.canvas.winfo_height())
+        xa, ya = self.to_world(0, 0)
+        xb, yb = self.to_world(vw, vh)
+        return min(xa, xb), min(ya, yb), max(xa, xb), max(ya, yb)
+
+    def _pois_in_view(self, entries):
+        if not entries or not self.data:
+            return []
+        x0, y0, x1, y1 = self._view_world_rect()
+        return [e for e in entries
+                if x0 <= e["x"] <= x1 and y0 <= e["y"] <= y1]
+
+    def visible_prefs(self):
+        if not self.show_prefs.get():
+            return []
+        return self._pois_in_view(self.prefs)
+
+    def visible_cities(self):
+        if not self.show_cities.get():
+            return []
+        return self._pois_in_view(self.cities)
+
+    def visible_airport_pois(self):
+        if not self.show_airports_poi.get():
+            return []
+        rmin = int(round(self.airport_rank.get()))
+        return [e for e in self._pois_in_view(self.airports_src)
+                if AIRPORT_RANK.get(e.get("type"), 0) >= rmin]
+
+    def visible_port_pois(self):
+        if not self.show_ports.get():
+            return []
+        return self._pois_in_view(self.ports_src)
 
     def extended_path(self, kind, entry, idx=None):
         """端点が表示中の別系統の経路ヘックスに隣接していれば、そのヘックスまで延長した経路 (描画用)。
@@ -1754,6 +1881,42 @@ class HexEditor(tk.Tk):
         if pil_over is not None and towns_pil:
             self._over_photo = ImageTk.PhotoImage(pil_over)
             c.create_image(0, 0, image=self._over_photo, anchor="nw")
+        # 拠点 (都道府県・都市・空港・港): ファイル記載の座標位置に、
+        # 表示範囲内にあるものだけ名称とアイコンを表示する
+        for e in self.visible_prefs():
+            sx, sy = self.to_screen(e["x"], e["y"])
+            self._draw_pref_icon(sx, sy, r_px)
+            if r_px >= 8:
+                c.create_text(sx + r_px * 0.85, sy, text=e["name"], anchor="w",
+                              font=("Meiryo", max(6, int(r_px * 0.5)), "bold"),
+                              fill="#b03a2e")
+        for e in self.visible_cities():
+            sx, sy = self.to_screen(e["x"], e["y"])
+            self._draw_city_icon(sx, sy, r_px)
+            if r_px >= 8:
+                c.create_text(sx + r_px * 0.75, sy, text=e["name"], anchor="w",
+                              font=("Meiryo", max(6, int(r_px * 0.5)), "bold"),
+                              fill=blend("#7b1010", a_towns))
+        airport_pois = self.visible_airport_pois()
+        for e in airport_pois:
+            sx, sy = self.to_screen(e["x"], e["y"])
+            self._draw_airport_icon(sx, sy, r_px)
+            if r_px >= 8:
+                c.create_text(sx + r_px * 0.85, sy, text=e["name"], anchor="w",
+                              font=("Meiryo", max(6, int(r_px * 0.5)), "bold"),
+                              fill=blend("#14406b", a_towns))
+        port_pois = self.visible_port_pois()
+        for e in port_pois:
+            sx, sy = self.to_screen(e["x"], e["y"])
+            self._draw_port_icon(sx, sy, r_px)
+            if r_px >= 8:
+                c.create_text(sx + r_px * 0.85, sy, text=e["name"], anchor="w",
+                              font=("Meiryo", max(6, int(r_px * 0.5)), "bold"),
+                              fill=blend("#14406b", a_towns))
+        rmin = int(round(self.airport_rank.get()))
+        self.airport_rank_label.config(
+            text=f"{AIRPORT_RANK_LABEL[rmin]} (表示 {len(airport_pois)} 件)")
+        self.port_count_label.config(text=f"表示 {len(port_pois)} 件")
         # 選択中の線形 (線形編集モード): ハンドル表示
         if self.mode.get() == "line" and self.selected_line:
             kind, idx = self.selected_line
@@ -1861,6 +2024,30 @@ class HexEditor(tk.Tk):
                                sx + (dx + 0.14) * u, sy + 0.05 * u, fill=line, outline="")
         c.create_rectangle(sx + 0.62 * u, sy - 0.85 * u, sx + 0.78 * u, sy - 0.3 * u,
                            fill=body, outline="")
+
+    def _draw_pref_icon(self, sx, sy, r_px):
+        """都道府県アイコン (旗) を (sx, sy) 中心に描く"""
+        c = self.canvas
+        u = max(3.0, r_px * 0.42)
+        col = "#b03a2e"
+        c.create_line(sx, sy - u, sx, sy + u, fill=col,
+                      width=max(1, int(u * 0.16)))
+        c.create_polygon(sx, sy - u, sx + 1.15 * u, sy - u * 0.62,
+                         sx, sy - u * 0.24, fill=col, outline="")
+
+    def _draw_port_icon(self, sx, sy, r_px):
+        """港アイコン (錨) を (sx, sy) 中心に描く"""
+        c = self.canvas
+        u = max(3.0, r_px * 0.42)
+        col = blend("#14406b", self.opacity_towns.get())
+        w = max(1, int(u * 0.16))
+        r = u * 0.28
+        c.create_oval(sx - r, sy - u, sx + r, sy - u + 2 * r, outline=col, width=w)
+        c.create_line(sx, sy - u + 2 * r, sx, sy + u * 0.8, fill=col, width=w)
+        c.create_line(sx - u * 0.55, sy - u * 0.25, sx + u * 0.55, sy - u * 0.25,
+                      fill=col, width=w)
+        c.create_arc(sx - u * 0.85, sy - u * 0.1, sx + u * 0.85, sy + u * 1.05,
+                     start=200, extent=140, style="arc", outline=col, width=w)
 
     def _draw_city_icon(self, sx, sy, r_px):
         """都市アイコン (ビル群) を (sx, sy) 中心に描く"""
@@ -2601,24 +2788,62 @@ class HexEditor(tk.Tk):
         # 原則: ビューアーで見えている内容 (チェック・スライダーの絞り込み結果) をそのまま出力する
         roads = [self._export_entry("road", i, r) for i, r in self.roads_to_draw()]
         rivers = [self._export_entry("river", i, r) for i, r in self.rivers_to_draw()]
-        out = {
-            "settings": self.data.get("settings", {}),
-            "hexes": self.data["hexes"],
-            "roads": roads,
-            "rivers": rivers,
-            "airports": [{"name": a["name"], "hex_id": a["hex_id"]} for a in self.airports],
-        }
-        out["towns"] = [
+        hexes = getattr(self, "real_hexes", None) or self.data["hexes"]
+        towns_out = [
             {"jiscode": g["jiscode"], "name": g["name"],
              "population": g["population"], "hex_id": g["hex_id"],
              "members": [m["jiscode"] for m in g["members"]]}
             for g in self.visible_towns()
         ]
+        # 都道府県・都市 (表示中のもの) を市町村と同じ形式で towns に追加
+        seen_jis = {t["jiscode"] for t in towns_out}
+        for e in self.visible_prefs() + self.visible_cities():
+            if e.get("jiscode") in seen_jis:
+                continue
+            hid = find_hex_id(e["x"], e["y"], hexes)
+            if hid is None:
+                continue
+            seen_jis.add(e["jiscode"])
+            towns_out.append({"jiscode": e["jiscode"], "name": e["name"],
+                              "population": e.get("population") or 0,
+                              "hex_id": hid, "members": [e["jiscode"]]})
+        # 空港: 手動登録分 + 表示中の airport.json 分
+        # (市町村のあるヘックスと、既に空港のあるヘックスは除外)
+        airports_out = [{"name": a["name"], "hex_id": a["hex_id"]}
+                        for a in self.airports]
+        used_hex = {a["hex_id"] for a in airports_out}
+        town_hexes = {t["hex_id"] for t in self.towns_in_map}
+        for e in sorted(self.visible_airport_pois(),
+                        key=lambda e: -AIRPORT_RANK.get(e.get("type"), 0)):
+            hid = find_hex_id(e["x"], e["y"], hexes)
+            if hid is None or hid in used_hex or hid in town_hexes:
+                continue
+            used_hex.add(hid)
+            airports_out.append({"name": e["name"], "hex_id": hid})
+        # 港: 表示中のものを ports に追加
+        ports_out = []
+        seen_port = set()
+        for e in self.visible_port_pois():
+            hid = find_hex_id(e["x"], e["y"], hexes)
+            if hid is None or (e["name"], hid) in seen_port:
+                continue
+            seen_port.add((e["name"], hid))
+            ports_out.append({"name": e["name"], "hex_id": hid})
+        out = {
+            "settings": self.data.get("settings", {}),
+            "hexes": self.data["hexes"],
+            "roads": roads,
+            "rivers": rivers,
+            "airports": airports_out,
+            "ports": ports_out,
+        }
+        out["towns"] = towns_out
         with open(p, "w", encoding="utf-8") as f:
             json.dump(out, f, ensure_ascii=False, indent=2)
         messagebox.showinfo("保存", f"保存しました: {p}\n"
                             f"ヘックス {len(out['hexes'])} / 道路 {len(out['roads'])} / "
-                            f"河川 {len(out['rivers'])} / 市町村 {len(out.get('towns', []))} / "
+                            f"河川 {len(out['rivers'])} / 市町村 {len(out['towns'])} / "
+                            f"空港 {len(out['airports'])} / 港 {len(out['ports'])} / "
                             f"線形は経路ヘックス列 (path) で保存")
 
 
