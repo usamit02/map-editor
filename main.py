@@ -50,12 +50,13 @@ TERRAINS = {
 # ゲーム側の仕様: マップは 128x128 = 16384 ヘックス固定 (CPU AI 最適化のため)
 MAP_SIZE = 128
 MAP_HEX_COUNT = MAP_SIZE * MAP_SIZE
-GRADES = ["国道", "道道・県道等", "その他"]
+GRADES = ["高速道路", "国道", "県道", "その他"]
 # 線の描画スタイル: 太さはヘックス半径に対する比率 (v2で国道=従来の2倍, 他も同等に)
 ROAD_STYLE = {
-    "国道":       {"color": "#d94f30", "wf": 0.44},
-    "道道・県道等": {"color": "#e0aa3e", "wf": 0.44},
-    "その他":     {"color": "#e0aa3e", "wf": 0.44},
+    "高速道路": {"color": "#00b057", "wf": 0.44},
+    "国道":     {"color": "#d94f30", "wf": 0.44},
+    "県道":     {"color": "#e0aa3e", "wf": 0.44},
+    "その他":   {"color": "#ffffff", "wf": 0.44},
 }
 RIVER_STYLE = {"color": "#5b8fd6", "wf": 0.44}
 
@@ -129,11 +130,30 @@ def find_hex_id(x, y, hexes):
 
 
 def road_grade(name):
+    """名前から等級を推定する (type の無い旧ファイル用)"""
+    if "自動車道" in name or "高速道路" in name:
+        return "高速道路"
     if "国道" in name:
         return "国道"
     if "道道" in name or "県道" in name or "府道" in name or "都道" in name:
-        return "道道・県道等"
+        return "県道"
     return "その他"
+
+
+# hexmap が出力する roads.type と等級の対応
+ROAD_TYPE_GRADES = {
+    "highway": "高速道路",
+    "national": "国道",
+    "prefectural": "県道",
+}
+
+
+def road_grade_of(road):
+    """道路の等級を roads の type から決める。
+    type の無い旧ファイルは名前から推定する"""
+    if "type" in road:
+        return ROAD_TYPE_GRADES.get(road["type"] or "", "その他")
+    return road_grade(road["name"])
 
 
 def rgba(color, alpha_pct):
@@ -595,7 +615,17 @@ def integrate_detected_roads(existing_entries, det_kokudo, det_other, neighbors,
         existing_hex.update(e["path"])
     # 他の路線と共有されているヘックス = 分岐点 (直線化でも必ず経由する)
     shared = {h for h, c in Counter(h for e in existing_entries for h in e["path"]).items() if c >= 2}
-    entries = [{"name": e["name"], "path": list(e["path"])} for e in existing_entries]
+    entries = []
+    for e in existing_entries:
+        entry = {"name": e["name"], "path": list(e["path"])}
+        if "type" in e:
+            entry["type"] = e["type"]
+        entries.append(entry)
+    type_by_name = {}
+    for e in entries:
+        if "type" in e:
+            type_by_name.setdefault(e["name"], e["type"])
+    has_types = bool(type_by_name)
     hex_names = {}
     for e in entries:
         for h in e["path"]:
@@ -627,10 +657,10 @@ def integrate_detected_roads(existing_entries, det_kokudo, det_other, neighbors,
         return True
 
     jobs = [
-        (set(det_kokudo) - existing_hex, [e for e in entries if "国道" in e["name"]], "国道（画像検出）"),
-        (set(det_other) - existing_hex, [e for e in entries if "国道" not in e["name"]], "道路（画像検出）"),
+        (set(det_kokudo) - existing_hex, [e for e in entries if "国道" in e["name"]], "国道（画像検出）", "national"),
+        (set(det_other) - existing_hex, [e for e in entries if "国道" not in e["name"]], "道路（画像検出）", ""),
     ]
-    for det, class_entries, fallback in jobs:
+    for det, class_entries, fallback, fallback_type in jobs:
         for comp in components_of(det, neighbors):
             comp_set = set(comp)
             if len(comp) <= 2:
@@ -674,7 +704,10 @@ def integrate_detected_roads(existing_entries, det_kokudo, det_other, neighbors,
                             for nm in hex_names.get(nb, ()):
                                 cnt[nm] += 1
                 name = cnt.most_common(1)[0][0] if cnt else fallback
-                entries.append({"name": name, "path": path})
+                new_entry = {"name": name, "path": path}
+                if has_types:
+                    new_entry["type"] = type_by_name.get(name, fallback_type)
+                entries.append(new_entry)
                 stats["new_routes"] += 1
     # 既存路線 (+挿入分) を直線化する。分岐点は必ず経由させる
     shared_now = {h for h, c in Counter(h for e in entries for h in e["path"]).items() if c >= 2}
@@ -767,7 +800,7 @@ class HexEditor(tk.Tk):
                   command=lambda _v: self.redraw()).pack(fill="x")
         self.road_min_label = ttk.Label(tab_road, text="")
         self.road_min_label.pack(anchor="w")
-        ttk.Label(tab_road, text="道路の等級 (名前から判定)").pack(anchor="w", pady=(8, 0))
+        ttk.Label(tab_road, text="道路の等級 (type から判定)").pack(anchor="w", pady=(8, 0))
         self.grade_vars = {}
         for g in GRADES:
             v = tk.BooleanVar(value=(g != "その他"))  # 「その他」は既定で非表示
@@ -1089,7 +1122,7 @@ class HexEditor(tk.Tk):
         if not self.show_roads.get():
             return False
         return (len(road["path"]) >= self.road_min.get()
-                and self.grade_vars[road_grade(road["name"])].get())
+                and self.grade_vars[road_grade_of(road)].get())
 
     def river_visible(self, river):
         if river["name"] in self.indiv_rivers:
@@ -1364,7 +1397,7 @@ class HexEditor(tk.Tk):
         # 道路: ヘックス単位で描き、都市のあるヘックスの内側は描かない (隣接ヘックスは辺まで描く)
         roads = self.roads_to_draw()
         for i, rd in roads:
-            st = ROAD_STYLE[road_grade(rd["name"])]
+            st = ROAD_STYLE[road_grade_of(rd)]
             w = max(1, int(r_px * st["wf"]))
             path = self.extended_path("road", rd, i)
             centers = []
@@ -1393,7 +1426,7 @@ class HexEditor(tk.Tk):
         for (ha, hb, se_) in self._cross_connectors("road", roads):
             if ha in town_hexes or hb in town_hexes:
                 continue
-            st = ROAD_STYLE[road_grade(se_["name"])]
+            st = ROAD_STYLE[road_grade_of(se_)]
             w = max(1, int(r_px * st["wf"]))
             hxa, hxb = self.hex_by_id[ha], self.hex_by_id[hb]
             scr = [self.to_screen(hxa["center_x"], hxa["center_y"]),
@@ -1966,7 +1999,10 @@ class HexEditor(tk.Tk):
         if not self.data:
             return
         names = sorted({r["name"] for r in self.data["roads"]})
-        items = [(n, f"{n} ({road_grade(n)})") for n in names]
+        grade_by_name = {}
+        for r in self.data["roads"]:
+            grade_by_name.setdefault(r["name"], road_grade_of(r))
+        items = [(n, f"{n} ({grade_by_name[n]})") for n in names]
         self._checklist("道路の個別追加", items, self.indiv_roads)
 
     def pick_rivers(self):
