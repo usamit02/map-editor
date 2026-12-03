@@ -995,6 +995,8 @@ class HexEditor(tk.Tk):
         self.neighbors = {}
         self._orig_paths = None        # 読込直後の roads/rivers (path のコピー)。全リセット用
         self._manual_backup = {}       # {(kind, index): 元の path} 手動編集の取消用
+        self._undo_stack = []          # 線形編集の Undo 履歴 (最大5回分)
+        self._redo_stack = []          # 線形編集の Redo 履歴
 
         # 補助画像
         self._font_cache = {}
@@ -1154,6 +1156,17 @@ class HexEditor(tk.Tk):
         ttk.Separator(tab_edit).pack(fill="x", pady=10)
         ttk.Label(tab_edit, text="線形編集: 線をクリックで選択 → ヘックスをクリックで経路に追加 (最適な位置に挿入)、経路上のヘックスをクリックで削除",
                   wraplength=300).pack(anchor="w")
+        row_undo = ttk.Frame(tab_edit)
+        row_undo.pack(anchor="w", pady=(4, 0))
+        self.undo_button = ttk.Button(row_undo, text="元に戻す (Undo)",
+                                      command=self.undo_line_edit)
+        self.undo_button.pack(side="left")
+        self.redo_button = ttk.Button(row_undo, text="やり直す (Redo)",
+                                      command=self.redo_line_edit)
+        self.redo_button.pack(side="left", padx=(4, 0))
+        self.undo_label = ttk.Label(tab_edit, text="")
+        self.undo_label.pack(anchor="w")
+        self._refresh_undo_buttons()
         ttk.Button(tab_edit, text="選択中の線形を元に戻す",
                    command=self.reset_selected_line).pack(anchor="w", pady=(4, 0))
         ttk.Button(tab_edit, text="全ての線形変更 (自動補正含む) を読込時の状態に戻す",
@@ -1279,6 +1292,7 @@ class HexEditor(tk.Tk):
         self._orig_paths = {"roads": _copy.deepcopy(data.get("roads", [])),
                             "rivers": _copy.deepcopy(data.get("rivers", []))}
         self._manual_backup = {}
+        self._clear_history()
         self.airports = [{"name": a.get("name", ""), "hex_id": a.get("hex_id")}
                          for a in (data.get("airports") or [])]
         self._refresh_airport_list()
@@ -2000,6 +2014,7 @@ class HexEditor(tk.Tk):
             def backup():
                 if (kind, idx) not in self._manual_backup:
                     self._manual_backup[(kind, idx)] = list(path)
+                self._push_undo()
 
             def cleanup():
                 # 削除・移動で生じた連続重複を取り除く
@@ -2132,6 +2147,7 @@ class HexEditor(tk.Tk):
                 return
             if (kind, idx) not in self._manual_backup:
                 self._manual_backup[(kind, idx)] = list(path)
+            self._push_undo()
             if hid in path:
                 if len(path) > 2:
                     path.remove(hid)
@@ -2159,6 +2175,58 @@ class HexEditor(tk.Tk):
                                 "白い点をクリック、または隣の点の上へドラッグ: その経路点を削除して直線的につなぐ\n"
                                 "ヘックスをクリック: 経路に追加 / 経路上のヘックスは削除")
 
+    # ------------------------------------------------------------ 線形編集の Undo/Redo
+    def _snapshot_lines(self):
+        import copy as _copy
+        return (_copy.deepcopy(self.data["roads"]),
+                _copy.deepcopy(self.data["rivers"]))
+
+    def _push_undo(self):
+        """手動編集の直前に、現在の道路・河川を履歴へ保存する (最大5回分)。
+        新しい編集をしたら Redo 履歴は消える"""
+        if not self.data:
+            return
+        self._undo_stack.append(self._snapshot_lines())
+        del self._undo_stack[:-5]
+        self._redo_stack.clear()
+        self._refresh_undo_buttons()
+
+    def undo_line_edit(self):
+        if not self.data or not self._undo_stack:
+            return
+        self._redo_stack.append(self._snapshot_lines())
+        del self._redo_stack[:-5]
+        self.data["roads"], self.data["rivers"] = self._undo_stack.pop()
+        self.selected_line = None
+        self._refresh_undo_buttons()
+        self.redraw()
+
+    def redo_line_edit(self):
+        if not self.data or not self._redo_stack:
+            return
+        self._undo_stack.append(self._snapshot_lines())
+        del self._undo_stack[:-5]
+        self.data["roads"], self.data["rivers"] = self._redo_stack.pop()
+        self.selected_line = None
+        self._refresh_undo_buttons()
+        self.redraw()
+
+    def _clear_history(self):
+        if hasattr(self, "_undo_stack"):
+            self._undo_stack.clear()
+            self._redo_stack.clear()
+        self._refresh_undo_buttons()
+
+    def _refresh_undo_buttons(self):
+        if not hasattr(self, "undo_button"):
+            return
+        self.undo_button.state(
+            ["!disabled"] if self._undo_stack else ["disabled"])
+        self.redo_button.state(
+            ["!disabled"] if self._redo_stack else ["disabled"])
+        self.undo_label.config(
+            text=f"Undo {len(self._undo_stack)} 回 / Redo {len(self._redo_stack)} 回")
+
     def reset_selected_line(self):
         if not self.selected_line:
             return
@@ -2166,6 +2234,7 @@ class HexEditor(tk.Tk):
         if (kind, idx) in self._manual_backup:
             self.data["roads" if kind == "road" else "rivers"][idx]["path"] = \
                 self._manual_backup.pop((kind, idx))
+            self._clear_history()
             self.redraw()
 
     def reset_all_lines(self):
@@ -2175,6 +2244,7 @@ class HexEditor(tk.Tk):
         self.data["roads"] = _copy.deepcopy(self._orig_paths["roads"])
         self.data["rivers"] = _copy.deepcopy(self._orig_paths["rivers"])
         self._manual_backup.clear()
+        self._clear_history()
         self.selected_line = None
         self.correct_label.config(text="")
         self.redraw()
@@ -2209,6 +2279,7 @@ class HexEditor(tk.Tk):
                 f"(単線化 {groups} 組) / 経由ヘックス {before_hex}→{after_hex}")
         if changed:
             self._manual_backup.clear()
+            self._clear_history()
             self.selected_line = None
             self.redraw()
         if reports:
@@ -2277,6 +2348,7 @@ class HexEditor(tk.Tk):
         self.data["rivers"], sv = correct_connections(self.data["rivers"], self.neighbors)
         after_k = sum(1 for r in self.data["roads"] if "国道" in r["name"])
         self._manual_backup.clear()
+        self._clear_history()
         self.selected_line = None
         self.correct_label.config(
             text=f"補正完了: 道路 {before_r}→{len(self.data['roads'])} 件 "
@@ -2325,6 +2397,7 @@ class HexEditor(tk.Tk):
             self.data["roads"], det_k, det_o, self.neighbors, self.hex_by_id, HEX_DY)
         self.data["roads"] = new_entries
         self._manual_backup.clear()
+        self._clear_history()
         self.selected_line = None
         self.indiv_roads.clear()
         self._update_indiv_labels()
