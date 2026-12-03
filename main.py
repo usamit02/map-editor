@@ -12,7 +12,7 @@
   3. マップ範囲内の市町村を人口スライダー(対数・無段階)で絞り込み表示
   4. 市町村を名前リストから個別に追加表示
   5. ヘックスごとに地形を変更
-  6. 編集結果を hex.json 形式で名前を付けて保存 (線形は path のヘックス列で保存)
+  6. 編集結果を .hexmap 形式で名前を付けて保存 (hex.json の内容 + マップ名・首都・初期資金。線形は path のヘックス列で保存)
   7. 保存した json を読み込んで再編集
   8. 右ドラッグで地図移動 / 左ペインの十字ボタンで微移動
   9. 補助画像 (道央.png / 道央地図.png 等) を重ね合わせ、拡大縮小に追従、透過度を無段階調整
@@ -1370,6 +1370,7 @@ class HexEditor(tk.Tk):
             self.set_hex_data(load_json(p), p)
 
     def set_hex_data(self, data, path=""):
+        self._hex_path = path
         set_geometry(detect_diameter(data["hexes"], data.get("settings") or {}))
         self._filled_count = fill_missing_hexes(data)
         self.data = data
@@ -2863,13 +2864,69 @@ class HexEditor(tk.Tk):
         out.pop("points", None)  # v3 では線形は path (ヘックス列) のみで表す
         return out
 
+    def _map_config_dialog(self, town_names):
+        """保存時のマップ設定 (マップ名・両陣営の首都・初期資金) を入力する
+        ポップアップ。首都は表示中の towns から選択する。
+        戻り値: {"name", "p", "e", "gold_p", "gold_e"} または None (キャンセル)"""
+        win = tk.Toplevel(self)
+        win.title("マップ設定")
+        win.transient(self)
+        result = {}
+        default_name = ""
+        if getattr(self, "_hex_path", ""):
+            default_name = os.path.splitext(os.path.basename(self._hex_path))[0]
+        name_var = tk.StringVar(value=default_name)
+        p_var = tk.StringVar(value=town_names[0] if town_names else "")
+        e_var = tk.StringVar(
+            value=town_names[1] if len(town_names) > 1 else town_names[0])
+        gp_var = tk.StringVar(value="2000")
+        ge_var = tk.StringVar(value="2000")
+        rows = [("マップ名", ttk.Entry(win, textvariable=name_var, width=32)),
+                ("プレイヤーの首都", ttk.Combobox(
+                    win, textvariable=p_var, values=town_names,
+                    state="readonly", width=30)),
+                ("CPUの首都", ttk.Combobox(
+                    win, textvariable=e_var, values=town_names,
+                    state="readonly", width=30)),
+                ("初期資金 (プレイヤー)", ttk.Entry(win, textvariable=gp_var, width=32)),
+                ("初期資金 (CPU)", ttk.Entry(win, textvariable=ge_var, width=32))]
+        for i, (label, widget) in enumerate(rows):
+            ttk.Label(win, text=label).grid(row=i, column=0, sticky="w",
+                                            padx=8, pady=3)
+            widget.grid(row=i, column=1, padx=8, pady=3)
+
+        def ok():
+            name = name_var.get().strip()
+            if not name:
+                messagebox.showwarning("マップ設定", "マップ名を入力してください",
+                                       parent=win)
+                return
+            try:
+                gp = int(gp_var.get().replace(",", "").strip())
+                ge = int(ge_var.get().replace(",", "").strip())
+                if gp < 0 or ge < 0:
+                    raise ValueError
+            except ValueError:
+                messagebox.showwarning(
+                    "マップ設定", "初期資金は0以上の整数で入力してください",
+                    parent=win)
+                return
+            result.update(name=name, p=p_var.get(), e=e_var.get(),
+                          gold_p=gp, gold_e=ge)
+            win.destroy()
+
+        btns = ttk.Frame(win)
+        btns.grid(row=len(rows), column=0, columnspan=2, pady=8)
+        ttk.Button(btns, text="保存する", command=ok).pack(side="left")
+        ttk.Button(btns, text="キャンセル",
+                   command=win.destroy).pack(side="left", padx=(8, 0))
+        win.protocol("WM_DELETE_WINDOW", win.destroy)
+        win.grab_set()
+        self.wait_window(win)
+        return result or None
+
     def save_as(self):
         if not self.data:
-            return
-        p = filedialog.asksaveasfilename(defaultextension=".json",
-                                         filetypes=[("JSON", "*.json")],
-                                         title="編集結果を hex.json 形式で保存")
-        if not p:
             return
         # 原則: ビューアーで見えている内容 (チェック・スライダーの絞り込み結果) をそのまま出力する
         roads = [self._export_entry("road", i, r) for i, r in self.roads_to_draw()]
@@ -2916,7 +2973,28 @@ class HexEditor(tk.Tk):
                 continue
             seen_port.add((e["name"], hid))
             ports_out.append({"name": e["name"], "hex_id": hid})
+        # マップ設定 (マップ名・首都・初期資金) をポップアップで入力する。
+        # 首都は表示中の towns から選ぶため、towns が無い場合は保存できない
+        if not towns_out:
+            messagebox.showwarning(
+                "保存", "表示中の市町村がないため首都を選択できません。"
+                        "市町村を表示してから保存してください")
+            return
+        cfg = self._map_config_dialog([t["name"] for t in towns_out])
+        if cfg is None:
+            return
+        p = filedialog.asksaveasfilename(
+            defaultextension=".hexmap",
+            filetypes=[("ヘックスマップ", "*.hexmap"), ("JSON", "*.json")],
+            title="編集結果を .hexmap 形式で保存")
+        if not p:
+            return
+        # hex.json の内容に map.json の内容 (name/cities/gold/units) を加える
         out = {
+            "name": cfg["name"],
+            "cities": {"p": cfg["p"], "e": cfg["e"]},
+            "gold": {"p": cfg["gold_p"], "e": cfg["gold_e"]},
+            "units": [],
             "settings": self.data.get("settings", {}),
             "hexes": self.data["hexes"],
             "roads": roads,
@@ -2928,6 +3006,7 @@ class HexEditor(tk.Tk):
         with open(p, "w", encoding="utf-8") as f:
             json.dump(out, f, ensure_ascii=False, indent=2)
         messagebox.showinfo("保存", f"保存しました: {p}\n"
+                            f"マップ「{cfg['name']}」 首都: プレイヤー {cfg['p']} / CPU {cfg['e']}\n"
                             f"ヘックス {len(out['hexes'])} / 道路 {len(out['roads'])} / "
                             f"河川 {len(out['rivers'])} / 市町村 {len(out['towns'])} / "
                             f"空港 {len(out['airports'])} / 港 {len(out['ports'])} / "
