@@ -3016,7 +3016,7 @@ class HexEditor(tk.Tk):
             "gold": {"p": cfg["gold_p"], "e": cfg["gold_e"]},
             "units": [],
             "settings": self.data.get("settings", {}),
-            "hexes": self.data["hexes"],
+            "hexes": [h for h in self.data["hexes"] if h.get("terrain") != "fill"],  # fill はゲーム側で補完されるため書き出さない
             "roads": roads,
             "rivers": rivers,
             "airports": airports_out,
