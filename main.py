@@ -1071,6 +1071,7 @@ class HexEditor(tk.Tk):
         top = ttk.Frame(self)
         top.pack(side="top", fill="x", padx=6, pady=4)
         ttk.Button(top, text="ヘックスマップを開く", command=self.open_hex).pack(side="left")
+        ttk.Button(top, text="新規地図作成", command=self.open_newmap).pack(side="left", padx=(4, 0))
         ttk.Button(top, text="名前を付けて保存", command=self.save_as).pack(side="left", padx=(12, 0))
         ttk.Button(top, text="全体表示", command=self.fit_view).pack(side="left", padx=(12, 0))
         ttk.Button(top, text="拡大", command=lambda: self.set_zoom(self.zoom * 1.25)).pack(side="left", padx=(4, 0))
@@ -1371,6 +1372,54 @@ class HexEditor(tk.Tk):
                        ("JSON", "*.json"), ("全てのファイル", "*.*")])
         if p:
             self.set_hex_data(load_json(p), p)
+
+    def open_newmap(self):
+        """新規地図作成: newmap フォルダの hexmap を別ウィンドウ (別プロセス)
+        で開く。hexmap 側で「マップを編集」を押すと生成データが
+        newmap/data/output/hex.json に保存されてウィンドウが閉じるので、
+        終了を検知してそのデータを読み込む"""
+        import subprocess
+        import sys
+        if getattr(self, "_newmap_proc", None) is not None \
+                and self._newmap_proc.poll() is None:
+            messagebox.showinfo("新規地図作成",
+                                "新規地図作成ウィンドウは既に開いています")
+            return
+        here = os.path.dirname(os.path.abspath(__file__))
+        app_py = os.path.join(here, "newmap", "app.py")
+        if not os.path.exists(app_py):
+            messagebox.showerror(
+                "新規地図作成",
+                f"newmap フォルダに hexmap が見つかりません。\n{app_py}")
+            return
+        self._newmap_out = os.path.join(
+            here, "newmap", "data", "output", "hex.json")
+        self._newmap_mtime = (os.path.getmtime(self._newmap_out)
+                              if os.path.exists(self._newmap_out) else None)
+        try:
+            self._newmap_proc = subprocess.Popen(
+                [sys.executable, app_py, "--handoff"],
+                cwd=os.path.join(here, "newmap"))
+        except OSError as exc:
+            messagebox.showerror(
+                "新規地図作成", f"hexmap を起動できませんでした。\n{exc}")
+            return
+        self._watch_newmap()
+
+    def _watch_newmap(self):
+        proc = getattr(self, "_newmap_proc", None)
+        if proc is None:
+            return
+        if proc.poll() is None:
+            self.after(800, self._watch_newmap)
+            return
+        self._newmap_proc = None
+        out = getattr(self, "_newmap_out", None)
+        if out and os.path.exists(out):
+            # 起動前からあった古いファイルは読み込まない (更新された場合のみ)
+            if self._newmap_mtime is None \
+                    or os.path.getmtime(out) != self._newmap_mtime:
+                self.set_hex_data(load_json(out), out)
 
     def set_hex_data(self, data, path=""):
         self._hex_path = path
@@ -3016,7 +3065,7 @@ class HexEditor(tk.Tk):
             "gold": {"p": cfg["gold_p"], "e": cfg["gold_e"]},
             "units": [],
             "settings": self.data.get("settings", {}),
-            "hexes": [h for h in self.data["hexes"] if h.get("terrain") != "fill"],  # fill はゲーム側で補完されるため書き出さない
+            "hexes": self.data["hexes"],
             "roads": roads,
             "rivers": rivers,
             "airports": airports_out,
