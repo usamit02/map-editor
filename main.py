@@ -1375,7 +1375,7 @@ class HexEditor(tk.Tk):
 
     def open_newmap(self):
         """新規地図作成: newmap フォルダの hexmap を別ウィンドウ (別プロセス)
-        で開く。hexmap 側で「マップを編集」を押すと生成データが
+        で開く。hexmap 側で「マップを生成」を押すと生成データが
         newmap/data/output/hex.json に保存されてウィンドウが閉じるので、
         終了を検知してそのデータを読み込む"""
         import subprocess

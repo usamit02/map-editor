@@ -1,3 +1,15 @@
+class GenerationCancelled(Exception):
+
+    """生成処理がユーザーにキャンセルされたことを示す例外"""
+
+
+def check_cancel(cancel_event):
+
+    if cancel_event is not None and cancel_event.is_set():
+
+        raise GenerationCancelled()
+
+
 def start_task(name, total=None):
 
     print()

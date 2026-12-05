@@ -3,6 +3,7 @@ import math
 import queue
 import sys
 import tempfile
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tkinter import (
@@ -19,9 +20,11 @@ from tkinter import (
     Menubutton,
     StringVar,
     Tk,
+    Toplevel,
     filedialog,
     messagebox,
 )
+from tkinter import ttk
 
 import geopandas as gpd
 from PIL import Image, ImageTk
@@ -52,7 +55,13 @@ from osm_provider import (
     get_profile,
     load_osm_features,
 )
-from progress import end_task, start_task, update_progress
+from progress import (
+    GenerationCancelled,
+    check_cancel,
+    end_task,
+    start_task,
+    update_progress,
+)
 from terrain_provider import (
     apply_marsh_rules,
     apply_mountain_rules,
@@ -140,7 +149,8 @@ def _diameter_for_axis_count(bounds, axis, count):
     return best_diameter / 1000
 
 
-def generate_hex_json(bounds, hex_diameter_km, output_file, progress):
+def generate_hex_json(bounds, hex_diameter_km, output_file, progress,
+                      cancel_event=None):
     output_file = Path(output_file)
     output_dir = output_file.parent / output_file.stem
     hex_tile_dir = output_dir / "hex_files"
@@ -148,7 +158,16 @@ def generate_hex_json(bounds, hex_diameter_km, output_file, progress):
     cache_dir = ROOT_DIR / "cache" / output_file.stem
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    progress("六角形グリッドを作成中...")
+    def stage(message):
+        # 段階の切り替わりでキャンセルを確認してから進捗を通知する
+        check_cancel(cancel_event)
+        progress(message)
+
+    def frac(value):
+        # 段階内の細かい進捗 (0.0-1.0) を内部形式で通知する
+        progress(f"__frac__{value:.4f}")
+
+    stage("六角形グリッドを作成中...")
     hexes = create_hex_grid(
         bounds,
         hex_diameter_km,
@@ -167,7 +186,7 @@ def generate_hex_json(bounds, hex_diameter_km, output_file, progress):
         grid_file = work_dir / "grid.gpkg"
         hexes.to_file(grid_file, driver="GPKG")
 
-        progress(f"地理院の標高タイルを取得中 (ズーム {relief_zoom})...")
+        stage(f"地理院の標高タイルを取得中 (ズーム {relief_zoom})...")
         relief_image, relief_world_file = download_mosaic(
             "relief",
             imagery_bounds,
@@ -175,7 +194,7 @@ def generate_hex_json(bounds, hex_diameter_km, output_file, progress):
             work_dir / "relief.png",
             GSI_CACHE_DIR,
         )
-        progress("地理院の標準地図タイルを取得中...")
+        stage("地理院の標準地図タイルを取得中...")
         standard_image, standard_world_file = download_mosaic(
             "std",
             imagery_bounds,
@@ -184,41 +203,52 @@ def generate_hex_json(bounds, hex_diameter_km, output_file, progress):
             GSI_CACHE_DIR,
         )
 
-        progress("六角形ごとの地図画像を準備中...")
+        stage("六角形ごとの地図画像を準備中...")
         export_hex_tiles(
             str(relief_image),
             str(relief_world_file),
             str(grid_file),
             str(hex_tile_dir),
+            cancel_event=cancel_event,
+            on_frac=lambda f: frac(0.18 + 0.11 * f),
         )
         export_hex_tiles(
             str(standard_image),
             str(standard_world_file),
             str(grid_file),
             str(sub_tile_dir),
+            cancel_event=cancel_event,
+            on_frac=lambda f: frac(0.29 + 0.11 * f),
         )
 
         hexes = gpd.read_file(grid_file).sort_values(
             ["col_index", "row_index"]
         )
-        progress("OSMから道路・河川データを取得中...")
+        stage("OSMから道路・河川データを取得中...")
         roads, rivers = load_osm_features(
             hexes,
             cache_dir=str(cache_dir),
+            cancel_event=cancel_event,
         )
 
-        progress("道路・河川の経路を作成中...")
+        stage("道路・河川の経路を作成中...")
         road_paths = build_road_paths(roads, hexes)
         river_paths = build_river_paths(rivers, hexes)
         hex_diameter_km = estimate_hex_diameter_km(hexes)
 
-        progress(f"{total_hexes}個のヘックスを解析中...")
+        stage(f"{total_hexes}個のヘックスを解析中...")
         start_task("ヘックス解析", total_hexes)
         results = []
         image_files = {}
 
+        done_count = 0
         for idx, row in hexes.iterrows():
             update_progress(idx, total_hexes)
+            done_count += 1
+            if done_count % 20 == 0:
+                check_cancel(cancel_event)
+            if done_count % 100 == 0:
+                frac(0.70 + 0.25 * done_count / total_hexes)
             hex_id = int(row["id"])
             image_file = hex_tile_dir / f"hex_{hex_id:04d}.png"
             sub_image_file = sub_tile_dir / f"hex_{hex_id:04d}.png"
@@ -252,7 +282,7 @@ def generate_hex_json(bounds, hex_diameter_km, output_file, progress):
             )
         end_task("ヘックス解析")
 
-        progress("地形の後処理中...")
+        stage("地形の後処理中...")
         apply_mountain_rules(results, hexes, image_files)
         apply_marsh_rules(results, hexes)
         profile = get_profile(hexes)
@@ -267,7 +297,7 @@ def generate_hex_json(bounds, hex_diameter_km, output_file, progress):
             "rivers": river_paths,
         }
 
-    progress("hex.jsonを保存中...")
+    stage("hex.jsonを保存中...")
     (output_dir / "attribution.txt").write_text(
         "標準地図・色別標高図: 国土地理院 "
         "https://maps.gsi.go.jp/development/ichiran.html\n"
@@ -283,10 +313,24 @@ def generate_hex_json(bounds, hex_diameter_km, output_file, progress):
     return output_file
 
 
+# 生成の各段階が始まる時点の大まかな進捗率 (%)。進捗バー表示用
+_STAGE_PCT = [
+    ("六角形グリッドを作成中", 0),
+    ("標高タイルを取得中", 2),
+    ("標準地図タイルを取得中", 10),
+    ("地図画像を準備中", 18),
+    ("OSMから道路・河川データを取得中", 40),
+    ("経路を作成中", 65),
+    ("個のヘックスを解析中", 70),
+    ("地形の後処理中", 95),
+    ("hex.jsonを保存中", 98),
+]
+
+
 class HexMapApp:
     def __init__(self, root, handoff=False):
         # handoff=True: 編集アプリ (map-editor) から起動された連携モード。
-        # 「マップを編集」ボタンで生成し、データを編集アプリへ渡して閉じる
+        # 「マップを生成」ボタンで生成し、データを編集アプリへ渡して閉じる
         self.handoff = handoff
         self.root = root
         self.root.title("地理院タイル Hexmap")
@@ -301,6 +345,9 @@ class HexMapApp:
         self.tile_jobs = {}
         self.map_generation = 0
         self.events = queue.Queue()
+        self._cancel_event = None
+        self._progress_win = None
+        self._last_pct = 0.0
         self.executor = ThreadPoolExecutor(max_workers=6)
         self.busy = False
 
@@ -401,7 +448,7 @@ class HexMapApp:
         )
         self.generate_button = Button(
             controls,
-            text="マップを編集" if self.handoff else "hex.jsonを生成",
+            text="マップを生成" if self.handoff else "hex.jsonを生成",
             command=self.start_generation,
             state="disabled",
         )
@@ -583,12 +630,23 @@ class HexMapApp:
                         error=True,
                     )
             elif event[0] == "progress":
-                self._set_status(event[1])
+                _, message, pct = event
+                if message:
+                    self._set_status(message)
+                self._update_progress_popup(message, pct)
+            elif event[0] == "cancelled":
+                self.busy = False
+                self.generate_button.configure(
+                    state="normal" if self._preview_valid else "disabled"
+                )
+                self._close_progress_popup()
+                self._set_status("生成をキャンセルしました。")
             elif event[0] == "success":
                 self.busy = False
                 self.generate_button.configure(
                     state="normal" if self._preview_valid else "disabled"
                 )
+                self._close_progress_popup()
                 output_file = event[1]
                 self._set_status(f"完了: {output_file}")
                 if self.handoff:
@@ -607,6 +665,7 @@ class HexMapApp:
                 self.generate_button.configure(
                     state="normal" if self._preview_valid else "disabled"
                 )
+                self._close_progress_popup()
                 self._set_status("生成に失敗しました。", error=True)
                 messagebox.showerror(
                     "生成エラー",
@@ -1079,17 +1138,32 @@ class HexMapApp:
         self.busy = True
         self.generate_button.configure(state="disabled")
         self._set_status("生成を開始します...")
+        self._cancel_event = threading.Event()
+        self._last_pct = 0.0
+        self._open_progress_popup()
         bounds = self.selection
         self.executor.submit(
             self._generate_in_background,
             bounds,
             diameter,
             output_file,
+            self._cancel_event,
         )
 
-    def _generate_in_background(self, bounds, diameter, output_file):
+    def _generate_in_background(self, bounds, diameter, output_file,
+                                cancel_event):
         def report(message):
-            self.events.put(("progress", message))
+            if message.startswith("__frac__"):
+                # 段階内の細かい進捗: 状況文は変えず % だけ更新する
+                self.events.put(("progress", None,
+                                 float(message[len("__frac__"):]) * 100))
+                return
+            pct = 0.0
+            for key, value in _STAGE_PCT:
+                if key in message:
+                    pct = value
+                    break
+            self.events.put(("progress", message, pct))
 
         try:
             result = generate_hex_json(
@@ -1097,10 +1171,58 @@ class HexMapApp:
                 diameter,
                 output_file,
                 report,
+                cancel_event=cancel_event,
             )
             self.events.put(("success", str(result)))
+        except GenerationCancelled:
+            self.events.put(("cancelled",))
         except Exception as exc:
             self.events.put(("error", exc))
+
+    # ---- 生成中ポップアップ (所要時間の目安・進捗バー・キャンセル) ----
+    def _open_progress_popup(self):
+        win = Toplevel(self.root)
+        win.title("マップを生成中")
+        win.transient(self.root)
+        win.resizable(False, False)
+        Label(
+            win,
+            text="マップの広さによって処理に10分～30分以上かかります",
+        ).pack(padx=16, pady=(14, 6))
+        self._progress_stage = Label(win, text="生成を開始します...")
+        self._progress_stage.pack(padx=16, anchor="w")
+        self._progress_bar = ttk.Progressbar(
+            win, mode="determinate", maximum=100, length=380)
+        self._progress_bar.pack(padx=16, pady=(4, 2))
+        self._progress_pct_label = Label(win, text="大まかな進捗: 約0%")
+        self._progress_pct_label.pack(padx=16, anchor="w")
+        self._progress_cancel_btn = Button(
+            win, text="キャンセル", command=self._request_cancel)
+        self._progress_cancel_btn.pack(pady=(8, 14))
+        # 閉じるボタンでは閉じない (キャンセルボタンで止める)
+        win.protocol("WM_DELETE_WINDOW", lambda: None)
+        self._progress_win = win
+
+    def _update_progress_popup(self, message, pct):
+        if self._progress_win is None:
+            return
+        if message:
+            self._progress_stage.config(text=message)
+        self._last_pct = max(self._last_pct, pct)
+        self._progress_bar.config(value=self._last_pct)
+        self._progress_pct_label.config(
+            text=f"大まかな進捗: 約{int(self._last_pct)}%")
+
+    def _request_cancel(self):
+        if self._cancel_event is not None:
+            self._cancel_event.set()
+        self._progress_cancel_btn.config(state="disabled")
+        self._progress_stage.config(text="キャンセルしています...")
+
+    def _close_progress_popup(self):
+        if self._progress_win is not None:
+            self._progress_win.destroy()
+            self._progress_win = None
 
 
 def main():
