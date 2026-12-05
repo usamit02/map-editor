@@ -1,3 +1,7 @@
 newmap/data
 newmap/cache
 newmap/__pycache__
+build
+dist
+hexmap-editor.spec
+hexmap-editor.zip
