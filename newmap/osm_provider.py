@@ -11,7 +11,7 @@ from collections import Counter
 from dataclasses import dataclass
 from shapely.geometry import LineString, MultiLineString
 from shapely.ops import linemerge, unary_union
-from progress import start_task, end_task
+from progress import start_task, end_task, check_cancel
 
 
 OVERPASS_API_URL = "https://overpass-api.de/api/interpreter"
@@ -430,7 +430,8 @@ def _apply_road_route_members(roads, way_routes):
 
 def load_osm_features(
     hexes_gdf,
-    cache_dir=None
+    cache_dir=None,
+    cancel_event=None
 ):
 
     if hexes_gdf.empty:
@@ -489,6 +490,8 @@ def load_osm_features(
         "対象道路:",
         ", ".join(road_types)
     )
+
+    check_cancel(cancel_event)
 
     start_task(
         "OSM主要道路取得"
@@ -563,6 +566,8 @@ def load_osm_features(
         ", ".join(river_types)
     )
 
+    check_cancel(cancel_event)
+
     start_task(
         "OSM主要河川取得"
     )
@@ -615,6 +620,8 @@ def load_osm_features(
     end_task(
         "OSM主要河川取得"
     )
+
+    check_cancel(cancel_event)
 
     return roads, rivers
 

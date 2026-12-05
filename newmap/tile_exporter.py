@@ -6,14 +6,17 @@ from PIL import ImageDraw
 from progress import (
     start_task,
     update_progress,
-    end_task
+    end_task,
+    check_cancel
 )
 
 def export_hex_tiles(
         png_file,
         pgw_file,
         gpkg_file,
-        output_dir):
+        output_dir,
+        cancel_event=None,
+        on_frac=None):
 
     print("PNG読込中...")
     img = Image.open(png_file).convert("RGBA")
@@ -83,11 +86,21 @@ def export_hex_tiles(
 
     start_task("ヘックス画像生成", total)
 
+    done = 0
+
     for index, row in hexes.iterrows():
         update_progress(
             index,
             total
         )
+
+        check_cancel(cancel_event)
+
+        done += 1
+
+        if on_frac is not None and done % 50 == 0:
+
+            on_frac(done / total)
 
         geom = row.geometry
 
