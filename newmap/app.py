@@ -70,12 +70,7 @@ from terrain_provider import (
 from tile_exporter import export_hex_tiles
 
 
-if getattr(sys, "frozen", False):
-    # exe 化時: コードは exe 内にあるため、生成データやキャッシュの
-    # 置き場は exe の隣の newmap フォルダとする
-    ROOT_DIR = Path(sys.executable).resolve().parent / "newmap"
-else:
-    ROOT_DIR = Path(__file__).resolve().parent
+ROOT_DIR = Path(__file__).resolve().parent
 GSI_CACHE_DIR = ROOT_DIR / "cache" / "gsi"
 MAP_WIDTH = 900
 MAP_HEIGHT = 620

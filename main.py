@@ -23,7 +23,6 @@
 import json
 import math
 import os
-import sys
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
@@ -204,14 +203,6 @@ def blend(color, alpha_pct):
     a = max(0.0, min(100.0, alpha_pct)) / 100.0
     r, g, b = (int(color[i:i + 2], 16) for i in (1, 3, 5))
     return "#%02x%02x%02x" % tuple(int(round(v * a + 255 * (1 - a))) for v in (r, g, b))
-
-
-def app_base_dir():
-    """アプリの基準フォルダ。exe 化 (PyInstaller) 時は exe の場所、
-    通常実行時はこのファイルの場所。data/ や newmap/ はここを基準に探す"""
-    if getattr(sys, "frozen", False):
-        return os.path.dirname(os.path.abspath(sys.executable))
-    return os.path.dirname(os.path.abspath(__file__))
 
 
 def load_json(path):
@@ -1331,7 +1322,7 @@ class HexEditor(tk.Tk):
     def _autoload(self):
         """起動時: data/ フォルダ (無ければアプリと同じフォルダ / カレント)
         から hex.json と拠点ファイル (town/city/pref/port/airport) を自動読込"""
-        here = app_base_dir()
+        here = os.path.dirname(os.path.abspath(__file__))
         bases = []
         for root in (here, os.getcwd()):
             for sub in ("data", ""):
@@ -1394,27 +1385,21 @@ class HexEditor(tk.Tk):
             messagebox.showinfo("新規地図作成",
                                 "新規地図作成ウィンドウは既に開いています")
             return
-        here = app_base_dir()
+        here = os.path.dirname(os.path.abspath(__file__))
+        app_py = os.path.join(here, "newmap", "app.py")
+        if not os.path.exists(app_py):
+            messagebox.showerror(
+                "新規地図作成",
+                f"newmap フォルダに hexmap が見つかりません。\n{app_py}")
+            return
         self._newmap_out = os.path.join(
             here, "newmap", "data", "output", "hex.json")
         self._newmap_mtime = (os.path.getmtime(self._newmap_out)
                               if os.path.exists(self._newmap_out) else None)
-        if getattr(sys, "frozen", False):
-            # exe 化時: hexmap のコードは exe 内にあるため、
-            # 自分自身を newmap モードで起動する
-            cmd = [sys.executable, "--run-newmap"]
-            cwd = None
-        else:
-            app_py = os.path.join(here, "newmap", "app.py")
-            if not os.path.exists(app_py):
-                messagebox.showerror(
-                    "新規地図作成",
-                    f"newmap フォルダに hexmap が見つかりません。\n{app_py}")
-                return
-            cmd = [sys.executable, app_py, "--handoff"]
-            cwd = os.path.join(here, "newmap")
         try:
-            self._newmap_proc = subprocess.Popen(cmd, cwd=cwd)
+            self._newmap_proc = subprocess.Popen(
+                [sys.executable, app_py, "--handoff"],
+                cwd=os.path.join(here, "newmap"))
         except OSError as exc:
             messagebox.showerror(
                 "新規地図作成", f"hexmap を起動できませんでした。\n{exc}")
@@ -3099,17 +3084,4 @@ class HexEditor(tk.Tk):
 
 
 if __name__ == "__main__":
-    if "--run-newmap" in sys.argv:
-        # exe 化時の連携: この exe 自身が hexmap (newmap) として
-        # 起動された場合。newmap のコードを読み込み、連携モード
-        # (--handoff) で実行する (通常実行時も同じ引数で動作確認できる)
-        _nm_dir = os.path.join(app_base_dir(), "newmap")
-        if os.path.isdir(_nm_dir) and _nm_dir not in sys.path:
-            sys.path.insert(0, _nm_dir)
-        sys.argv = [a for a in sys.argv if a != "--run-newmap"]
-        if "--handoff" not in sys.argv:
-            sys.argv.append("--handoff")
-        import app as _newmap_app
-        _newmap_app.main()
-    else:
-        HexEditor().mainloop()
+    HexEditor().mainloop()
