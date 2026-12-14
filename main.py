@@ -1033,12 +1033,12 @@ class HexEditor(tk.Tk):
         self.indiv_rivers = set()
         self.indiv_towns = set()
         self.selected_hex = None
-        self.airports = []             # [{"name": str, "hex_id": int}] hex.json の airports
+        self.airports = []             # [{"name": str, "hex_id": int, "type": str}] 手動登録・読込分
         self.prefs = []                # pref.json (都道府県庁所在地) 座標正規化済み
         self.cities = []               # city.json (都市) 座標正規化済み
         self.ports_src = []            # port.json (港) 座標正規化済み
         self.airports_src = []         # airport.json (空港) 座標正規化済み
-        self.ports = []                # 手動登録した港 [{"name": str, "hex_id": int}]
+        self.ports = []                # 手動登録・読込分の港 [{"name": str, "hex_id": int, "type": str}]
         self._place_listboxes = {}     # ポップアップ表示中の空港/港リスト (kind -> Listbox)
         self.map_cfg = {}              # .hexmap から読み込んだマップ設定 (name/cities/gold)
         self.selected_line = None      # ("road"|"river", index)
@@ -1469,10 +1469,12 @@ class HexEditor(tk.Tk):
                             "rivers": _copy.deepcopy(data.get("rivers", []))}
         self._manual_backup = {}
         self._clear_history()
-        self.airports = [{"name": a.get("name", ""), "hex_id": a.get("hex_id")}
+        self.airports = [{"name": a.get("name", ""), "hex_id": a.get("hex_id"),
+                          "type": a.get("type", "")}
                          for a in (data.get("airports") or [])]
         self._refresh_airport_list()
-        self.ports = [{"name": p.get("name", ""), "hex_id": p.get("hex_id")}
+        self.ports = [{"name": p.get("name", ""), "hex_id": p.get("hex_id"),
+                       "type": p.get("type", "")}
                       for p in (data.get("ports") or [])]
         self._refresh_place_list("port")
         # ファイルに保存されていた市町村は通常の市町村として扱う
@@ -2253,7 +2255,7 @@ class HexEditor(tk.Tk):
                 name = v.strip()
             else:
                 messagebox.showwarning("空港の追加", "名称は必須です。入力してください")
-        self.airports.append({"name": name, "hex_id": self.selected_hex})
+        self.airports.append({"name": name, "hex_id": self.selected_hex, "type": ""})
         self._refresh_airport_list()
         self.redraw()
 
@@ -2280,7 +2282,7 @@ class HexEditor(tk.Tk):
                 name = v.strip()
             else:
                 messagebox.showwarning("港の追加", "名称は必須です。入力してください")
-        self.ports.append({"name": name, "hex_id": self.selected_hex})
+        self.ports.append({"name": name, "hex_id": self.selected_hex, "type": ""})
         self._refresh_place_list("port")
         self.redraw()
 
@@ -3035,7 +3037,8 @@ class HexEditor(tk.Tk):
                               "hex_id": hid, "members": [e["jiscode"]]})
         # 空港: 手動登録分 + 表示中の airport.json 分
         # (市町村のあるヘックスと、既に空港のあるヘックスは除外)
-        airports_out = [{"name": a["name"], "hex_id": a["hex_id"]}
+        airports_out = [{"name": a["name"], "hex_id": a["hex_id"],
+                         "type": a.get("type", "")}
                         for a in self.airports]
         used_hex = {a["hex_id"] for a in airports_out}
         town_hexes = {t["hex_id"] for t in self.towns_in_map}
@@ -3045,9 +3048,11 @@ class HexEditor(tk.Tk):
             if hid is None or hid in used_hex or hid in town_hexes:
                 continue
             used_hex.add(hid)
-            airports_out.append({"name": e["name"], "hex_id": hid})
+            airports_out.append({"name": e["name"], "hex_id": hid,
+                                 "type": e.get("type", "")})
         # 港: 手動登録分 + 表示中の port.json 分
-        ports_out = [{"name": p["name"], "hex_id": p["hex_id"]}
+        ports_out = [{"name": p["name"], "hex_id": p["hex_id"],
+                      "type": p.get("type", "")}
                      for p in self.ports]
         seen_port = {(p["name"], p["hex_id"]) for p in ports_out}
         for e in self.visible_port_pois():
@@ -3055,7 +3060,8 @@ class HexEditor(tk.Tk):
             if hid is None or (e["name"], hid) in seen_port:
                 continue
             seen_port.add((e["name"], hid))
-            ports_out.append({"name": e["name"], "hex_id": hid})
+            ports_out.append({"name": e["name"], "hex_id": hid,
+                              "type": e.get("type", "")})
         # マップ設定 (マップ名・首都・初期資金) をポップアップで入力する。
         # 首都は表示中の towns から選ぶため、towns が無い場合は保存できない
         if not towns_out:
